@@ -5,6 +5,16 @@ namespace Recipe.Api.Services;
 
 public sealed partial class IngredientNormalizer
 {
+    /// <summary>
+    /// One instance for callers that have no business holding their own.
+    ///
+    /// Every table in this class is static and nothing here is written after construction, so an instance
+    /// carries no state and two of them cannot disagree. It exists because the static helpers that compare
+    /// two recipe titles need to ask whether a word is a known ingredient, and threading a normalizer down
+    /// to them would put a parameter on every call site of a method that takes two strings.
+    /// </summary>
+    public static readonly IngredientNormalizer Shared = new();
+
     private static readonly (string Canonical, string[] Aliases)[] Concepts =
     [
         ("black pepper", ["freshly ground black pepper", "ground black pepper", "black peppercorns", "black pepper"]),
@@ -372,6 +382,14 @@ public sealed record RecipeMatch(
     IReadOnlyList<RecipeIngredient> MissingIngredients,
     int RequiredIngredientCount,
     int AvailableIngredientCount,
+    /// <summary>
+    /// The internal relevance score: the weighted formula over basket utilisation, availability, dish
+    /// suitability and cuisine fit. This orders the results and decides whether a batch is strong enough
+    /// to hand over. It is NOT the number shown to the customer -- see
+    /// <see cref="AvailabilityPercentage"/> -- because a recipe can be highly relevant to a basket while
+    /// still needing a long shopping list, and showing the relevance score beside the words "ingredient
+    /// match" claimed the second thing while measuring the first.
+    /// </summary>
     int MatchPercentage,
     double Coverage,
     double Availability,
@@ -393,5 +411,38 @@ public sealed record RecipeMatch(
     /// anything against a recipe. This is what separates beef tacos from taco meat.
     /// </summary>
     double DishSuitability,
+    /// <summary>
+    /// Whether this recipe belongs to the kitchen the customer chose, in [0,1], from the publisher's own
+    /// recipeCuisine, the dish the title names, and any other cuisine the title names. 1.0 when no cuisine
+    /// was asked for, so that an unfiltered search is not marked down across the board.
+    /// </summary>
+    double CuisineFitScore,
+    /// <summary>What the cuisine evidence said, for the logs and the match reason.</summary>
+    CuisineStanding CuisineStanding,
+    /// <summary>
+    /// How much of what this recipe needs the customer already has, as a percentage of its non-pantry
+    /// ingredients. This is the customer-facing number: it is what "ingredient match" means to somebody
+    /// standing in their kitchen, and it is the one figure on the card they can act on.
+    /// </summary>
+    int AvailabilityPercentage,
+    /// <summary>
+    /// How much of the customer's basket this recipe uses, as a percentage, weighted the same way the
+    /// ranking weights it. Reported beside the availability figure so that the two questions stay apart.
+    /// </summary>
+    int BasketUsePercentage,
     bool MainIngredientPresent,
-    string MatchReason);
+    string MatchReason,
+    /// <summary>
+    /// How many of the recipe's ingredient lines could not be read as an ingredient at all, and so are
+    /// neither available nor missing.
+    ///
+    /// Usually zero. It is not always zero, because the name is extracted from the publisher's line and
+    /// some lines defeat it -- a line that reduces to nothing but noise words leaves no concept to
+    /// compare against a basket, so it drops out of the arithmetic silently.
+    ///
+    /// That silence is tolerable for a percentage and not tolerable for "Cook with what I have", which is
+    /// a promise that nothing needs buying. A line nobody could read is a line nobody can promise about,
+    /// so the strict mode counts these and excludes the recipe rather than claiming the kitchen is
+    /// complete.
+    /// </summary>
+    int UnreadableIngredientCount = 0);

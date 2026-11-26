@@ -9,20 +9,31 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
         IEnumerable<RecipeIngredient> requiredIngredients,
         string? mainIngredient = null,
         string? publisherCategory = null,
-        string? mealType = null)
+        string? mealType = null,
+        string? requestedCuisine = null,
+        string? publisherCuisine = null,
+        string? title = null)
     {
         var pantryNames = pantry
             .Where(item => !string.IsNullOrWhiteSpace(item.Name))
             .Select(item => item.Name.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
-        var meaningfulRequired = requiredIngredients
+        var statedRequired = requiredIngredients
             .Where(item => !string.IsNullOrWhiteSpace(item.Name))
             .Where(item => !normalizer.IsPantryStaple(MatchText(item)))
+            .ToList();
+        var meaningfulRequired = statedRequired
             .GroupBy(item => normalizer.Normalize(MatchText(item)), StringComparer.Ordinal)
             .Where(group => !string.IsNullOrWhiteSpace(group.Key))
             .Select(group => group.First())
             .ToList();
+
+        // The lines that fell out of the grouping above: neither the extracted name nor the publisher's
+        // own line left a concept to compare against the basket. They are not counted as missing, because
+        // nothing is known about them, and that is precisely why the strict mode has to see them.
+        var unreadableRequired = statedRequired
+            .Count(item => normalizer.Normalize(MatchText(item)).Length == 0);
 
         var available = new List<RecipeIngredient>();
         var missing = new List<RecipeIngredient>();
@@ -106,7 +117,7 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
         var usesACarrier = carrierConcepts.Count == 0 ||
                            carrierConcepts.Any(concept => usedConcepts.Contains(concept));
 
-        var course = RecipeCourses.Classify(publisherCategory);
+        var course = RecipeCourses.Classify(publisherCategory, title);
         var wholeDishWanted = RecipeCourses.WantsAWholeDish(mealType);
         var isAWholeDish = !wholeDishWanted ||
                            course is RecipeCourse.Main or RecipeCourse.Unknown;
@@ -116,10 +127,35 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
         // and from taco stuffed peppers, which is a dinner that leaves the tortillas in the cupboard.
         var suitability = (usesACarrier ? 0.6d : 0d) + (isAWholeDish ? 0.4d : 0d);
 
+        // Whether it is the kitchen that was asked for. Previously absent from this formula entirely, which
+        // is how a page the publisher called American outranked one the publisher called Mexican.
+        var cuisine = CuisineFit.Assess(requestedCuisine, publisherCuisine, title);
+
+        // The four parts of a match, and what each is for:
+        //
+        //   utilisation 0.40  how much of the customer's basket gets used -- the point of the app
+        //   availability 0.25  how much of the recipe they already have -- the length of the shopping list
+        //   suitability 0.20  whether it is a dinner rather than a filling or a sauce
+        //   cuisine     0.15  whether it is the kitchen they chose
+        //
+        // The cuisine share is the smallest because ingredients are what the customer typed in and the
+        // cuisine is a picker they may have left alone, and it is large enough to settle two recipes a
+        // couple of points apart on ingredients -- which is exactly the case the client reported.
         var matchPercentage = mainIngredientPresent
             ? (int)Math.Round(
-                (basketUtilisation * 0.45d + availability * 0.30d + suitability * 0.25d) * 100d,
+                (basketUtilisation * 0.40d + availability * 0.25d +
+                 suitability * 0.20d + cuisine.Score * 0.15d) * 100d,
                 MidpointRounding.AwayFromZero)
+            : 0;
+
+        // The two numbers the customer can act on, kept apart from the relevance score above and from each
+        // other. A recipe can use the whole basket and still need six more things bought; those are
+        // different facts and the app has room to say both.
+        var availabilityPercentage = mainIngredientPresent
+            ? (int)Math.Round(availability * 100d, MidpointRounding.AwayFromZero)
+            : 0;
+        var basketUsePercentage = mainIngredientPresent
+            ? (int)Math.Round(basketUtilisation * 100d, MidpointRounding.AwayFromZero)
             : 0;
         return new RecipeMatch(
             available,
@@ -131,8 +167,18 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
             availability,
             basketUtilisation,
             suitability,
+            cuisine.Score,
+            cuisine.Standing,
+            availabilityPercentage,
+            basketUsePercentage,
             mainIngredientPresent,
-            BuildMatchReason(matchPercentage, available, missing, mainIngredientPresent));
+            BuildMatchReason(
+                availabilityPercentage,
+                basketUsePercentage,
+                available,
+                missing,
+                mainIngredientPresent),
+            unreadableRequired);
     }
 
     /// <summary>
@@ -159,7 +205,10 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
         IEnumerable<Guid>? recentlyShownRecipeIds = null,
         bool onlyUseAvailableIngredients = false,
         string? mainIngredient = null,
-        string? mealType = null)
+        string? mealType = null,
+        string? requestedCuisine = null,
+        int wantedCount = 4,
+        int minimumRelevance = 0)
     {
         var recentIds = recentlyShownRecipeIds?.ToHashSet() ?? [];
         var candidates = recipes
@@ -170,10 +219,18 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
                     recipe.Ingredients,
                     mainIngredient,
                     recipe.PublisherCategory,
-                    mealType);
+                    mealType,
+                    requestedCuisine,
+                    recipe.Cuisine,
+                    recipe.Title);
                 var enriched = recipe with
                 {
-                    IngredientMatch = match.MatchPercentage,
+                    // The card's figure is what the customer has of this recipe; the relevance score is
+                    // what ordered the batch. Two numbers, two names, neither standing in for the other.
+                    IngredientMatch = match.AvailabilityPercentage,
+                    RelevanceScore = match.MatchPercentage,
+                    BasketUsePercentage = match.BasketUsePercentage,
+                    CuisineStandingLabel = CuisineFit.Label(match.CuisineStanding),
                     AvailableIngredients = match.AvailableIngredients,
                     MissingIngredients = match.MissingIngredients,
                     RequiredIngredientCount = match.RequiredIngredientCount,
@@ -184,15 +241,69 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
                     enriched,
                     Score(enriched, providerIndex) - (recentIds.Contains(enriched.Id) ? 35 : 0),
                     recentIds.Contains(enriched.Id),
-                    match.MainIngredientPresent);
+                    match.MainIngredientPresent,
+                    match.CuisineStanding,
+                    match.UnreadableIngredientCount);
             })
             .Where(item => item.MainIngredientPresent)
             .ToList();
 
+        // A recipe whose publisher placed it in a different kitchen from the one the customer chose is not
+        // a primary result. Measured on 26 November 2026 the cuisine term pushed those down the order but
+        // still left them in the batch, which is what the client objected to: picking Mexican and being
+        // shown a recipe its own publisher calls Indian is a wrong answer however well it fits the basket.
+        //
+        // Only a confirmed mismatch -- somebody stated a cuisine and it was not the one asked for. A page
+        // that states nothing is Unknown and stays, because that is most of the web.
+        //
+        // Kept only if excluding them would leave nothing at all, since no recipes is a worse answer than
+        // a recipe from the wrong kitchen. The search itself now looks for replacements rather than
+        // relying on this, so a batch should rarely arrive here needing them.
+        if (!string.IsNullOrWhiteSpace(requestedCuisine))
+        {
+            var fitting = candidates
+                .Where(item => !CuisineFit.IsConfirmedMismatch(item.CuisineStanding))
+                .ToList();
+            if (fitting.Count > 0)
+            {
+                candidates = fitting;
+            }
+        }
+
+        // The absolute relevance floor, applied here as well as in the search, and without the escape
+        // hatch the cuisine rule above has.
+        //
+        // The search already refuses to accept anything below it, so on the live path this normally
+        // removes nothing. It is here because this is the last gate before the customer and the floor was
+        // previously enforced in one place only: a recipe that arrived from the cache, from a retry pass,
+        // or from either of the other two providers was never measured against it. A bar enforced in one
+        // of four paths is the inconsistency the client found, not a bar.
+        //
+        // Nothing is kept back to avoid an empty result. Where the cuisine rule relents rather than return
+        // nothing -- a recipe from the wrong kitchen still being a recipe -- this does not, because a
+        // result this far from the basket is not an answer to the question that was asked.
+        if (minimumRelevance > 0)
+        {
+            candidates = candidates
+                .Where(item => item.Recipe.RelevanceScore >= minimumRelevance)
+                .ToList();
+        }
+
+        // "Cook with what I have" is a promise, not a sort order: every ingredient the recipe needs is
+        // already in the kitchen. So a recipe qualifies only when nothing non-pantry is missing AND every
+        // one of its lines was legible enough to decide that about.
+        //
+        // The second half is the part that was missing. An ingredient line PLATE cannot reduce to a
+        // concept is dropped before the available/missing split, so it counted as neither -- and a recipe
+        // with one unreadable line looked complete. That is the one failure this mode must not have: the
+        // customer is told they can cook tonight without going out.
+        //
+        // Pantry staples -- salt, pepper, water, oil -- are assumed present and are not part of the
+        // promise. That is deliberate and is what the notice beside the results says.
         if (onlyUseAvailableIngredients)
         {
             candidates = candidates
-                .Where(item => MissingCount(item.Recipe) == 0)
+                .Where(item => MissingCount(item.Recipe) == 0 && item.UnreadableIngredientCount == 0)
                 .ToList();
         }
 
@@ -207,9 +318,9 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
         // match for. Measured on 25 November 2026, a Korean basket led with a sheet-pan japchae using 24% of
         // the basket because it needed no shopping, above three recipes using 68%.
         const int promotionBand = 20;
-        var bestMatch = candidates.Max(item => item.Recipe.IngredientMatch);
+        var bestMatch = candidates.Max(item => item.Recipe.RelevanceScore);
         bool StrongEnoughToLead(RankedRecipe item) =>
-            item.Recipe.IngredientMatch >= bestMatch - promotionBand;
+            item.Recipe.RelevanceScore >= bestMatch - promotionBand;
 
         var leading = new List<RankedRecipe>();
         var traditionalNearMatch = candidates
@@ -218,7 +329,7 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
             .Where(item => MissingCount(item.Recipe) is >= 1 and <= 3)
             .OrderBy(item => item.WasRecentlyShown)
             .ThenBy(item => MissingCount(item.Recipe))
-            .ThenByDescending(item => item.Recipe.IngredientMatch)
+            .ThenByDescending(item => item.Recipe.RelevanceScore)
             .ThenByDescending(item => item.Score)
             .FirstOrDefault();
         if (traditionalNearMatch is not null)
@@ -231,7 +342,7 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
             .Where(StrongEnoughToLead)
             .Where(item => leading.All(selected => selected.Recipe.Id != item.Recipe.Id))
             .OrderBy(item => item.WasRecentlyShown)
-            .ThenByDescending(item => item.Recipe.IngredientMatch)
+            .ThenByDescending(item => item.Recipe.RelevanceScore)
             .ThenByDescending(item => item.Score)
             .FirstOrDefault();
         if (completeMatch is not null)
@@ -247,7 +358,7 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
             // and this put it straight back, because needing no shopping also scores highest here.
             leading.Add(candidates
                 .OrderBy(item => item.WasRecentlyShown)
-                .ThenByDescending(item => item.Recipe.IngredientMatch)
+                .ThenByDescending(item => item.Recipe.RelevanceScore)
                 .ThenByDescending(item => item.Score)
                 .First());
         }
@@ -267,7 +378,7 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
             .Select(item => new
             {
                 Item = item,
-                Band = item.Recipe.IngredientMatch / bandWidth,
+                Band = item.Recipe.RelevanceScore / bandWidth,
                 RandomOrder = Random.Shared.Next(),
             })
             .OrderBy(item => item.Item.WasRecentlyShown)
@@ -275,10 +386,50 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
             .ThenBy(item => item.RandomOrder)
             .Select(item => item.Item);
 
-        return leading
-            .Concat(variedRemainder)
-            .Select(item => item.Recipe)
-            .ToList();
+        return SpreadAcrossDishFamilies(
+            leading.Concat(variedRemainder).Select(item => item.Recipe).ToList(),
+            wantedCount);
+    }
+
+    /// <summary>
+    /// Reorders so that the results the customer is shown are as many different dinners as the list can
+    /// supply, without dropping anything.
+    ///
+    /// Deduplication has already removed the pages that are the same recipe. This answers the separate
+    /// question the client raised: two quesadillas and two fajitas are not four dinners, and a cooking
+    /// method in one title and not the other should not buy the second slot. Measured on 26 November 2026
+    /// the client's basket returned exactly that -- Ground Beef Quesadillas, Spiced BBQ Beef Quesadillas,
+    /// Sheet Pan Steak Fajitas and Beef Fajitas -- all four distinct recipes, two dinners.
+    ///
+    /// Nothing is discarded: a recipe whose family is already taken moves behind the ones that are new, so
+    /// if the list has only two families it still returns four recipes. Three dinners is a worse answer to
+    /// the customer than two quesadillas, and the search is the right place to go looking for a third.
+    /// </summary>
+    private static List<RecipeSuggestion> SpreadAcrossDishFamilies(
+        List<RecipeSuggestion> ordered,
+        int wantedCount)
+    {
+        if (ordered.Count <= 1 || wantedCount <= 1)
+        {
+            return ordered;
+        }
+
+        var shown = new List<RecipeSuggestion>();
+        var held = new List<RecipeSuggestion>();
+        foreach (var recipe in ordered)
+        {
+            if (shown.Count < wantedCount &&
+                !DishFamily.AlreadyRepresented(recipe.Title, shown.Select(item => item.Title)))
+            {
+                shown.Add(recipe);
+            }
+            else
+            {
+                held.Add(recipe);
+            }
+        }
+
+        return shown.Concat(held).ToList();
     }
 
     private static int MissingCount(RecipeSuggestion recipe) =>
@@ -302,19 +453,24 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
         var usefulComplexity = Math.Min(recipe.RequiredIngredientCount, 8) * 1.2;
         var excessComplexityPenalty = Math.Max(0, recipe.RequiredIngredientCount - 12) * 1.5;
 
-        return (recipe.IngredientMatch * 0.55) + nearMatchBonus + providerRelevance +
+        return (recipe.RelevanceScore * 0.55) + nearMatchBonus + providerRelevance +
                usefulComplexity - excessComplexityPenalty;
     }
 
+    /// <summary>
+    /// The sentence shown under a recipe. It states the two ingredient figures separately and never the
+    /// relevance score, which is an ordering number and means nothing to somebody in their kitchen.
+    /// </summary>
     private static string BuildMatchReason(
-        int matchPercentage,
+        int availabilityPercentage,
+        int basketUsePercentage,
         IReadOnlyList<RecipeIngredient> available,
         IReadOnlyList<RecipeIngredient> missing,
         bool mainIngredientPresent)
     {
         if (!mainIngredientPresent)
         {
-            return "0% match - the selected main ingredient is not part of this recipe.";
+            return "The selected main ingredient is not part of this recipe.";
         }
 
         var used = string.Join(", ", available
@@ -334,12 +490,15 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
             1 => $"only {missingNames} is missing",
             _ => $"{missingNames} are missing"
         };
-        return $"{matchPercentage}% match - {usedText}; {missingText}.";
+        return $"You have {availabilityPercentage}% of what this recipe needs and it uses "
+            + $"{basketUsePercentage}% of your ingredients - {usedText}; {missingText}.";
     }
 
     private sealed record RankedRecipe(
         RecipeSuggestion Recipe,
         double Score,
         bool WasRecentlyShown,
-        bool MainIngredientPresent);
+        bool MainIngredientPresent,
+        CuisineStanding CuisineStanding = CuisineStanding.NotAsked,
+        int UnreadableIngredientCount = 0);
 }

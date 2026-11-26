@@ -109,6 +109,26 @@ public sealed class CookingGuideOptions
     public bool Enabled { get; init; } = true;
 
     /// <summary>
+    /// Whether the guide is written when the customer opens a recipe rather than during the search.
+    ///
+    /// On, because the guide is what a search spends its time on and three quarters of it is wasted.
+    /// Measured on 26 November 2026 over seventeen cuisine baskets, a median search took 12.80 seconds and
+    /// the one batched call that writes four guides accounted for roughly nine of them -- while the
+    /// customer, on the results screen, can read none of them. They open one recipe, so three guides were
+    /// written for nobody.
+    ///
+    /// Nothing about safety moves with it. Allergen and dietary validation runs over the publisher's
+    /// ingredient data, twice, before ranking and long before this step, and a recipe that fails it is
+    /// never returned at all. The guide is PLATE's own writing about a dish that has already been
+    /// validated and shown.
+    ///
+    /// Off restores the previous behaviour of writing the whole batch during the search and caching it
+    /// complete. On, the cached response holds no guides either, so a repeated search is as quick as a
+    /// first one and each recipe's guide is written when somebody opens it.
+    /// </summary>
+    public bool DeferUntilRecipeOpened { get; init; } = true;
+
+    /// <summary>
     /// Enough for a batch of four guides with room to spare. Truncation is the failure mode that cost the
     /// old pipeline whole searches, so this is set loosely rather than tightly.
     /// </summary>

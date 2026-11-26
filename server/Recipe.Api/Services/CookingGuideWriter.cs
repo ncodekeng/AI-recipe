@@ -69,6 +69,34 @@ public sealed class CookingGuideWriter(
     public bool IsConfigured => _settings.IsConfigured;
 
     /// <summary>
+    /// Whether a search writes the whole batch's guides itself, or leaves each one until its recipe is
+    /// opened. See <see cref="CookingGuideOptions.DeferUntilRecipeOpened"/>.
+    /// </summary>
+    public bool WritesDuringSearch => _guide.Enabled && !_guide.DeferUntilRecipeOpened;
+
+    /// <summary>
+    /// Writes the guide for one recipe, for the screen the customer has just opened.
+    ///
+    /// The same one call and the same prompt as the batch, with one dish in it, so there is no second way
+    /// of writing a guide to keep in step. Returns an empty list when no guide could be written, which the
+    /// caller shows as a recipe without one -- exactly as the batch path does.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> WriteGuideAsync(
+        RecipeSuggestion recipe,
+        CancellationToken cancellationToken)
+    {
+        if (!_guide.Enabled || !IsConfigured)
+        {
+            return [];
+        }
+
+        var guided = await AddCookingGuidesAsync(
+            new RecipeGenerationResponse([recipe], "Cooking guide", string.Empty),
+            cancellationToken);
+        return guided.Recipes.Count > 0 ? guided.Recipes[0].Steps : [];
+    }
+
+    /// <summary>
     /// Fills in a cooking guide for every recipe in the batch that has no method, and returns the batch.
     /// A recipe that already carries a publisher's method keeps it untouched.
     /// </summary>

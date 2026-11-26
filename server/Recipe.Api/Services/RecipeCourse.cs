@@ -91,6 +91,42 @@ public static class RecipeCourses
     }
 
     /// <summary>
+    /// What this page is, from the publisher's category first and the culinary table second.
+    ///
+    /// The category is the publisher's own statement and wins wherever they made one. Where they made none
+    /// -- which is most pages -- the table is asked what the dish the title names is eaten as, because a
+    /// dish recorded as a side is a side whoever writes it up. That is still structured data about a dish
+    /// and not a keyword read out of a title: the title is only used to find the dish, exactly as it is for
+    /// deduplication, and a title the table does not recognise returns Unknown and is not penalised.
+    ///
+    /// Titles themselves stay out of this. A title is marketing -- "The Only Taco Meat You Need" -- and
+    /// keyword-matching one is what produced the fault this work started from.
+    /// </summary>
+    public static RecipeCourse Classify(string? recipeCategory, string? title)
+    {
+        var stated = Classify(recipeCategory);
+        if (stated is not RecipeCourse.Unknown)
+        {
+            return stated;
+        }
+
+        var declared = CuisineDishes.MealTypesOf(CuisineDishes.DishNameFrom(title));
+        if (declared.Count == 0)
+        {
+            return RecipeCourse.Unknown;
+        }
+
+        // The most generous reading of what the table records. A dish eaten as either a salad or a side is
+        // a dinner for anyone who wants it to be, so one main-course meal type is enough.
+        var courses = declared.Select(Classify).ToList();
+        return courses.Contains(RecipeCourse.Main)
+            ? RecipeCourse.Main
+            : courses.Contains(RecipeCourse.Component)
+                ? RecipeCourse.Component
+                : RecipeCourse.Unknown;
+    }
+
+    /// <summary>
     /// Does the customer's chosen meal type want a dish rather than a part of one?
     ///
     /// Somebody asking for dinner does not want a jar of spice rub. Somebody asking for a snack or a side

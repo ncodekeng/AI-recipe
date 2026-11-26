@@ -34,8 +34,57 @@ public sealed class PublisherRecipePageClient
     /// </summary>
     private const int MaxScriptTagsScanned = 2000;
 
+    /// <remarks>
+    /// The quantity allows a mixed number -- a whole number followed by a fraction, as "1 1/2 cups" or
+    /// "1½ tsp". American publishers write amounts that way constantly, and without it the regex matched
+    /// the "1" alone and left "1/2 cups cucumber (chopped" as the ingredient's name. Measured on
+    /// 26 November 2026 that one pattern accounted for every unreadable ingredient name in the run: 49 of
+    /// 1,902 missing-ingredient lines, across twelve distinct names, all of this shape.
+    /// </remarks>
     private static readonly Regex IngredientPrefix = new(
-        "^(?:about\\s+|approximately\\s+)?(?:\\d+(?:[./]\\d+)?|[\\u00BC\\u00BD\\u00BE\\u2153\\u2154\\u215B\\u215C\\u215D\\u215E])(?:\\s*(?:-|\\u2013|to)\\s*(?:\\d+(?:[./]\\d+)?|[\\u00BC\\u00BD\\u00BE\\u2153\\u2154\\u215B\\u215C\\u215D\\u215E]))?\\s*(?:\\([^)]{1,40}\\)\\s*)?(?:(?:cups?|tablespoons?|tbsp|teaspoons?|tsp|grams?|g|kilograms?|kg|millilitres?|milliliters?|ml|litres?|liters?|l|ounces?|oz|pounds?|lb|cloves?|cans?|tins?|packs?|packages?|slices?|pieces?|pinches?|bunches?)\\b[.,]?\\s*)?(?:of\\s+)?",
+        "^(?:about\\s+|approximately\\s+)?"
+        + "(?:\\d+(?:[./]\\d+)?(?:\\s*(?:\\d+\\s*/\\s*\\d+|[\\u00BC\\u00BD\\u00BE\\u2153\\u2154\\u215B\\u215C\\u215D\\u215E]))?"
+        + "|[\\u00BC\\u00BD\\u00BE\\u2153\\u2154\\u215B\\u215C\\u215D\\u215E])"
+        + "(?:\\s*(?:-|\\u2013|to|x)\\s*(?:\\d+(?:[./]\\d+)?|[\\u00BC\\u00BD\\u00BE\\u2153\\u2154\\u215B\\u215C\\u215D\\u215E]))?"
+        + "\\s*(?:\\([^)]{1,40}\\)\\s*)?"
+        + "(?:(?:cups?|tablespoons?|tbsp|teaspoons?|tsp|grams?|g|kilograms?|kg|millilitres?|milliliters?"
+        + "|ml|litres?|liters?|l|ounces?|oz|pounds?|lb|cloves?|cans?|tins?|packs?|packages?|slices?"
+        + "|pieces?|pinches?|bunches?|sprigs?|sticks?|handfuls?)\\b[.,]?\\s*)?(?:of\\s+)?",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(100));
+
+    /// <summary>
+    /// A publisher's aside inside the ingredient name: "cucumber (chopped)", "beef (grass fed) mince".
+    /// Removed because it is preparation rather than identity, and because an unclosed one -- the line was
+    /// truncated, or the publisher never closed it -- otherwise leaves a dangling bracket in the name.
+    /// </summary>
+    private static readonly Regex Parenthetical = new(
+        "\\s*\\([^)]*\\)?",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(100));
+
+    /// <summary>
+    /// A second statement of the same quantity in another unit system, left behind once the first has
+    /// been stripped: the "/5½oz" of "150g/5½oz small mushrooms", or the "(240ml)" of "1 cup (240ml) milk".
+    ///
+    /// It has to begin with the slash or the bracket, so that this can never eat the ingredient itself --
+    /// the pattern only ever matches text the publisher marked as a parenthetical or an alternative, and
+    /// a bare quantity at the start of a line is IngredientPrefix's business.
+    /// </summary>
+    /// <remarks>
+    /// The second quantity-and-unit pair is optional because imperial is routinely two of them:
+    /// "500g/1lb 2oz beef mince" states pounds and ounces, and matching only the first left "2oz beef
+    /// mince" as the ingredient's name.
+    /// </remarks>
+    private static readonly Regex SecondaryQuantity = new(
+        "^\\s*[/(]\\s*"
+        + "[\\d\\u00BC\\u00BD\\u00BE\\u2153\\u2154\\u215B\\u215C\\u215D\\u215E]+(?:[./]\\d+)?\\s*"
+        + "(?:fl\\s*)?(?:cups?|tablespoons?|tbsp|teaspoons?|tsp|grams?|g|kilograms?|kg|millilitres?"
+        + "|milliliters?|ml|litres?|liters?|l|ounces?|oz|pounds?|lb)?"
+        + "(?:\\s+[\\d\\u00BC\\u00BD\\u00BE\\u2153\\u2154\\u215B\\u215C\\u215D\\u215E]+(?:[./]\\d+)?\\s*"
+        + "(?:fl\\s*)?(?:cups?|tablespoons?|tbsp|teaspoons?|tsp|grams?|g|kilograms?|kg|millilitres?"
+        + "|milliliters?|ml|litres?|liters?|l|ounces?|oz|pounds?|lb))?"
+        + "\\b[.,]?\\s*\\)?\\s*",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
         TimeSpan.FromMilliseconds(100));
 
@@ -917,17 +966,104 @@ public sealed class PublisherRecipePageClient
             AttributionRequired: false);
     }
 
+    /// <summary>
+    /// The ingredient a publisher's line is about, read out of the line itself.
+    ///
+    /// Three things in a real ingredient line defeat the naive reading, and each one was measured against
+    /// live search output on 25 and 26 November 2026:
+    ///
+    ///   - a second unit system. BBC Good Food writes "150g/5\u00bdoz small mushrooms", so stripping the first
+    ///     quantity leaves "/5\u00bdoz small mushrooms" as the ingredient's name.
+    ///   - a preparation descriptor before the food. "4 bone-in, skin-on chicken thighs" cut at the first
+    ///     comma gives "bone-in", and "4 boneless, skinless chicken breasts" gives "boneless" -- which is
+    ///     a noise word, so it normalized to nothing at all and the chicken vanished from the recipe.
+    ///     Those two cost a chicken search a result each, because ranking drops a recipe whose main
+    ///     ingredient it cannot find.
+    ///   - a line that is descriptors all the way down, leaving nothing to name.
+    ///
+    /// These matter beyond the name on the card: this name is what decides whether the customer has the
+    /// ingredient, so a line read wrongly moves the availability percentage they are shown.
+    ///
+    /// What this deliberately does not do is strip descriptors from the front of a segment that has real
+    /// content. "Ground coriander" has to stay whole, because the concept table reads it as the spice and
+    /// a bare "coriander" as the herb -- two different shopping trips. Only a segment that is nothing but
+    /// descriptors is skipped.
+    /// </summary>
     private static string GuessIngredientName(string original, Match prefix)
     {
         var remainder = prefix.Success ? original[prefix.Length..] : original;
-        var comma = remainder.IndexOf(',');
-        if (comma > 0)
+
+        // A second quantity in another unit system, in brackets or after a slash. Twice, because
+        // "1 cup (240ml/8fl oz) milk" exists.
+        for (var pass = 0; pass < 2; pass++)
         {
-            remainder = remainder[..comma];
+            var secondary = SecondaryQuantity.Match(remainder);
+            if (!secondary.Success || secondary.Length == 0)
+            {
+                break;
+            }
+
+            remainder = remainder[secondary.Length..];
         }
 
-        return CleanText(remainder).Trim(' ', '-', '\u2013', ':', ';', '.');
+        // The first comma-separated part that names something, rather than the first part full stop.
+        var segments = remainder.Split(',');
+        var named = segments.FirstOrDefault(NamesAnIngredient) ?? remainder;
+
+        // The publisher's aside about how to prepare it, which is not part of what the ingredient is.
+        named = Parenthetical.Replace(named, " ");
+
+        var cleaned = CleanText(named).Trim(' ', '-', '\u2013', ':', ';', '.', '/', '(', ')');
+        return cleaned.Length > 0
+            ? cleaned
+            // Nothing in the line named a food. Handing back the whole line is better than handing back a
+            // descriptor: the line is at least what the publisher wrote, and RecipeRankingService falls
+            // back to it when a name carries nothing.
+            : CleanText(remainder).Trim(' ', '-', '\u2013', ':', ';', '.', '/', '(', ')');
     }
+
+    /// <summary>
+    /// Does this part of a line name a food, or is it only describing one? True as soon as one word is
+    /// neither a preparation descriptor, a unit, nor a number -- the test is deliberately generous,
+    /// because the cost of a false "no" is losing the ingredient and the cost of a false "yes" is a
+    /// slightly long name.
+    /// </summary>
+    private static bool NamesAnIngredient(string segment) =>
+        WordPattern.Matches(segment)
+            .Select(match => match.Value)
+            .Any(word =>
+                !PreparationDescriptors.Contains(word) &&
+                !double.TryParse(word, NumberStyles.Any, CultureInfo.InvariantCulture, out _));
+
+    /// <summary>
+    /// Words that describe how an ingredient was prepared, sold or sized, rather than what it is. A line
+    /// part made only of these names no food.
+    ///
+    /// Hyphenated forms are split into their parts by <see cref="WordPattern"/>, so "bone-in" is tested as
+    /// "bone" and "in". That is why the bare words are here as well.
+    /// </summary>
+    private static readonly HashSet<string> PreparationDescriptors = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "a", "an", "and", "or", "of", "the", "to", "in", "on", "off", "at", "about", "approximately",
+        "plus", "more", "extra", "optional", "divided", "taste", "needed", "such", "as", "room",
+        "temperature", "very", "good", "quality", "best", "preferably", "ideally", "generous",
+        "bone", "boneless", "bones", "skin", "skinless", "skinned", "rind", "rindless", "fat", "trimmed",
+        "free", "range", "organic", "farmed", "wild", "fresh", "freshly", "frozen", "defrosted", "thawed",
+        "dried", "dry", "ripe", "unripe", "raw", "uncooked", "cooked", "leftover", "cold", "warm", "hot",
+        "softened", "melted", "chilled", "large", "medium", "small", "baby", "jumbo", "king", "mini",
+        "thick", "thin", "thickly", "thinly", "finely", "coarsely", "roughly", "lightly", "well", "packed",
+        "chopped", "diced", "cubed", "sliced", "minced", "grated", "shredded", "crushed", "mashed",
+        "peeled", "cored", "seeded", "deseeded", "pitted", "stemmed", "stoned", "deveined", "rinsed",
+        "washed", "drained", "halved", "quartered", "cut", "into", "pieces", "piece", "chunks", "chunk",
+        "strips", "wedges", "rings", "lengths", "batons", "florets",
+        "cup", "cups", "tablespoon", "tablespoons", "tbsp", "teaspoon", "teaspoons", "tsp", "gram",
+        "grams", "g", "kilogram", "kilograms", "kg", "millilitre", "millilitres", "milliliter",
+        "milliliters", "ml", "litre", "litres", "liter", "liters", "l", "ounce", "ounces", "oz", "pound",
+        "pounds", "lb", "lbs", "fl", "pinch", "pinches", "dash", "handful", "can", "cans", "tin", "tins",
+        "jar", "jars", "pack", "packs", "package", "packages", "packet", "packets", "box", "bottle",
+        "carton", "container", "tub", "block", "bunch", "bunches", "sprig", "sprigs", "clove", "cloves",
+        "slice", "slices", "stick", "sticks", "stalk", "stalks", "head", "heads", "sheet", "sheets",
+    };
 
     private static int? ReadDurationMinutes(JsonElement recipe, string propertyName)
     {

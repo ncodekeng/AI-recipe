@@ -7,7 +7,19 @@ namespace Recipe.Api.Services;
 public enum AiOperation
 {
     IngredientScan,
-    RecipeGeneration
+    RecipeGeneration,
+
+    /// <summary>
+    /// Writing one recipe's cooking guide, after the customer opens it.
+    ///
+    /// Deliberately not counted against the daily recipe allowance. The search that found the recipe was
+    /// already counted, and the guide is part of that search's result -- charging for it again would mean
+    /// a customer who opens all four recipes pays five times for one search.
+    ///
+    /// It has an allowance of its own instead -- DailyCookingGuideLimit -- and it takes the
+    /// one-request-at-a-time lock and charges the global budget, because it is a real model call.
+    /// </summary>
+    CookingGuide
 }
 
 public sealed record UsageRejection(int StatusCode, string Title, string Detail);
@@ -69,23 +81,40 @@ public sealed class AiUsageGuard(IOptions<UsageControlOptions> options, TimeProv
                     "Wait for the current scan or recipe request to finish before trying again.");
             }
 
-            var used = operation == AiOperation.IngredientScan ? usage.Scans : usage.Recipes;
-            var limit = operation == AiOperation.IngredientScan
-                ? Math.Max(0, _options.DailyScanLimit)
-                : Math.Max(0, _options.DailyRecipeLimit);
+            var used = operation switch
+            {
+                AiOperation.IngredientScan => usage.Scans,
+                AiOperation.CookingGuide => usage.Guides,
+                _ => usage.Recipes,
+            };
+            var limit = operation switch
+            {
+                AiOperation.IngredientScan => Math.Max(0, _options.DailyScanLimit),
+                AiOperation.CookingGuide => Math.Max(0, _options.DailyCookingGuideLimit),
+                _ => Math.Max(0, _options.DailyRecipeLimit),
+            };
 
+            // A guide has its own allowance rather than none. It is still kept off the recipe allowance --
+            // the search that found the recipe was already counted and charging again would mean opening
+            // all four results costs five searches -- but "not counted against that" turned into "not
+            // counted at all", which left the one endpoint that calls a model with no per-client ceiling.
             if (!hasUnlimitedQuota && used >= limit)
             {
                 return Reject(
                     usage,
                     429,
-                    "Today's free allowance has been used.",
+                    operation == AiOperation.CookingGuide
+                        ? "Today's cooking guide allowance has been used."
+                        : "Today's free allowance has been used.",
                     $"Your allowance resets at {NextResetUtc():HH:mm} UTC.");
             }
 
-            var estimatedCost = operation == AiOperation.IngredientScan
-                ? Math.Max(0, _options.EstimatedScanCostUsd)
-                : Math.Max(0, _options.EstimatedRecipeCostUsd);
+            var estimatedCost = operation switch
+            {
+                AiOperation.IngredientScan => Math.Max(0, _options.EstimatedScanCostUsd),
+                AiOperation.CookingGuide => Math.Max(0, _options.EstimatedCookingGuideCostUsd),
+                _ => Math.Max(0, _options.EstimatedRecipeCostUsd),
+            };
 
             if (_options.GlobalDailyBudgetUsd > 0 &&
                 _estimatedSpendUsd + estimatedCost > _options.GlobalDailyBudgetUsd)
@@ -140,6 +169,13 @@ public sealed class AiUsageGuard(IOptions<UsageControlOptions> options, TimeProv
             {
                 usage.Scans++;
                 _estimatedSpendUsd += Math.Max(0, _options.EstimatedScanCostUsd);
+            }
+            else if (operation == AiOperation.CookingGuide)
+            {
+                // Counted against its own allowance and the global budget, and never against the recipe
+                // allowance: see AiOperation.CookingGuide.
+                usage.Guides++;
+                _estimatedSpendUsd += Math.Max(0, _options.EstimatedCookingGuideCostUsd);
             }
             else
             {
@@ -218,5 +254,8 @@ public sealed class AiUsageGuard(IOptions<UsageControlOptions> options, TimeProv
     {
         public int Scans { get; set; }
         public int Recipes { get; set; }
+
+        /// <summary>Cooking guides written for this client today, against its own daily allowance.</summary>
+        public int Guides { get; set; }
     }
 }

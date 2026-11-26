@@ -45,22 +45,63 @@ public static class RecipeDishConcept
     // Overlap scoring alone cannot make that call: those two share "beef" and "brisket" and differ by one
     // token, scoring higher than "Garlic and Tomato Chicken with Rice" against "One pot tomato basil
     // chicken rice", which genuinely IS one dinner. Method and form have to be compared separately.
-    private static readonly HashSet<string> Distinguishers = new(StringComparer.OrdinalIgnoreCase)
+    /// <summary>
+    /// How the dish was cooked. Two titles that disagree here are different dinners, always: a barbecue
+    /// brisket and a slow-roast brisket are two words apart and nobody would call them one recipe.
+    /// </summary>
+    private static readonly HashSet<string> Methods = new(StringComparer.OrdinalIgnoreCase)
     {
         "barbecue", "bbq", "grill", "grilled", "fried", "fry", "stir", "roast", "roasted", "smoked",
         "braised", "poached", "steamed", "pickled", "marinated", "stuffed", "battered", "crumbed",
-        "curry", "stew", "soup", "broth", "salad", "sandwich", "toastie", "burger", "wrap", "taco",
-        "burrito", "pie", "tart", "quiche", "frittata", "omelette", "pancake", "fritter", "risotto",
-        "paella", "casserole", "lasagne", "lasagna", "pizza", "kebab", "skewer", "noodle", "noodles",
-        "ramen", "pho", "sushi", "dumpling", "pasty", "chilli", "chili", "ragu", "bolognese",
-        "carbonara", "tagine", "biryani", "pilaf", "pilau", "stroganoff", "schnitzel", "meatball",
-        "meatballs", "nugget", "nuggets", "wellington", "hotpot", "crumble", "gratin", "parmigiana",
     };
+
+    /// <summary>
+    /// What the dish is served as. Normally this separates dinners too -- a chicken rice and a chicken
+    /// rice soup are not one recipe -- but unlike a cooking method it can be redundant, because a dish
+    /// name often carries its own form. Fajitas come in tortillas by definition, so "Ground Beef Fajitas"
+    /// and "Ground Beef Fajita Tacos" are one dinner written up twice even though only the second says
+    /// taco. That exception is allowed in IsSameDish, and only when the table recognises both titles as
+    /// the same dish; a form word is otherwise treated exactly as a method word.
+    /// </summary>
+    /// <summary>
+    /// Forms grouped by the dinner they name, in a fixed order, with every spelling that names it. The
+    /// grouping is what <see cref="FormWord"/> needs: "lasagne" and "lasagna" are one kind of dinner, and
+    /// no stemmer brings them together because they differ before any suffix. The order is fixed so that
+    /// one title always yields one answer.
+    /// </summary>
+    private static readonly (string Family, string[] Spellings)[] FormFamilies =
+    [
+        // A casserole and a hotpot are a stew. They were three families, which made a lamb hotpot and a
+        // beef casserole two different dinners in the same batch; a diner would call both of them stew.
+        ("curry", ["curry"]), ("stew", ["stew", "casserole", "hotpot"]),
+        ("soup", ["soup", "broth"]), ("salad", ["salad"]),
+        ("sandwich", ["sandwich", "toastie"]), ("burger", ["burger"]), ("wrap", ["wrap"]),
+        ("taco", ["taco"]), ("burrito", ["burrito"]), ("pie", ["pie", "pasty"]), ("tart", ["tart"]),
+        ("quiche", ["quiche"]), ("frittata", ["frittata", "omelette"]), ("pancake", ["pancake"]),
+        ("fritter", ["fritter"]), ("risotto", ["risotto"]), ("paella", ["paella"]),
+        ("lasagne", ["lasagne", "lasagna"]), ("pizza", ["pizza"]),
+        ("kebab", ["kebab", "skewer"]), ("noodles", ["noodle", "noodles"]), ("ramen", ["ramen"]),
+        ("pho", ["pho"]), ("sushi", ["sushi"]), ("dumpling", ["dumpling"]), ("chilli", ["chilli", "chili"]),
+        ("ragu", ["ragu", "bolognese"]), ("carbonara", ["carbonara"]), ("tagine", ["tagine"]),
+        ("biryani", ["biryani"]), ("pilaf", ["pilaf", "pilau"]), ("stroganoff", ["stroganoff"]),
+        ("schnitzel", ["schnitzel"]), ("meatballs", ["meatball", "meatballs"]),
+        ("nuggets", ["nugget", "nuggets"]), ("wellington", ["wellington"]), ("crumble", ["crumble"]),
+        ("gratin", ["gratin"]), ("parmigiana", ["parmigiana"]),
+    ];
+
+    private static readonly HashSet<string> Forms =
+        FormFamilies.SelectMany(entry => entry.Spellings).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly HashSet<string> Distinguishers =
+        Methods.Concat(Forms).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     // Tokens are stemmed before comparison, so the lookup set has to be stemmed the same way or
     // "barbecue" would never match the "barbecu" a title reduces to.
     private static readonly HashSet<string> DistinguisherStems =
         Distinguishers.Select(Stem).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly HashSet<string> MethodStems =
+        Methods.Select(Stem).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     // A title that is a list of recipes rather than one. Checked after the publisher suffix is removed,
     // so "Beef brisket recipes - Jamie Oliver" is caught by the same rule as a bare "Beef brisket recipes".
@@ -181,6 +222,31 @@ public static class RecipeDishConcept
     }
 
     /// <summary>
+    /// The kind of dinner this title names, where it names one: a soup, a curry, a taco, a pizza. The
+    /// family name rather than the spelling found, so that a lasagne and a lasagna are one answer.
+    ///
+    /// For <see cref="DishFamily"/>, which needs a family for the titles the culinary table does not hold.
+    /// </summary>
+    public static string? FormWord(string? title)
+    {
+        var tokens = Tokens(title);
+        if (tokens.Count == 0)
+        {
+            return null;
+        }
+
+        foreach (var (family, spellings) in FormFamilies)
+        {
+            if (spellings.Any(spelling => tokens.Contains(Stem(spelling))))
+            {
+                return family;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// The dish a title describes, reduced to its content words so that two write-ups of one dinner match.
     /// Returns an empty string when a title says nothing identifying.
     /// </summary>
@@ -209,11 +275,48 @@ public static class RecipeDishConcept
             return false;
         }
 
-        // A method or form named in one title and not the other means a different dinner, whatever the
-        // overlap says. Checked before scoring so no threshold can override it.
-        var methodsA = a.Where(DistinguisherStems.Contains).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var methodsB = b.Where(DistinguisherStems.Contains).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // The culinary table's own answer first, where it has one, because word overlap cannot reach these.
+        //
+        // Measured on 26 November 2026, three of the four results for a Korean basket were bibimbap --
+        // "Easy Bibimbap Bowl Recipe", "Bibimbap (Korean Mixed Rice Bowl)" and "Simple Veggie Bibimbap" --
+        // and an Italian basket returned "Cheesy Lasagna" and "Classic lasagne". Overlap scores those pairs
+        // at a third or less, and stemming cannot bring "lasagna" and "lasagne" together, because the two
+        // spellings differ before any suffix a stemmer would trim. The table already holds both spellings
+        // as one dish, so it is asked.
+        var dish = CuisineDishes.DishNameFrom(first);
+        var agreedDish = dish is not null &&
+                         dish.Equals(CuisineDishes.DishNameFrom(second), StringComparison.OrdinalIgnoreCase);
+
+        // A method or form the dish already implies is the publisher describing it, not a different dinner.
+        // Fajitas come in tortillas and pad see ew is stir-fried, so "Ground Beef Fajitas" against "Ground
+        // Beef Fajita Tacos", and "Shrimp Pad See Ew" against "Pad See Ew (Thai Stir-Fried Noodles)", are
+        // each one dish described at two lengths. Only excused when the table agrees both titles are that
+        // dish, and only for the method the table itself declares -- a grill and a fry are still two
+        // dinners whatever the dish is called.
+        var implied = agreedDish ? ImpliedWords(dish!) : [];
+
+        var methodsA = Distinguishing(a, MethodStems, implied);
+        var methodsB = Distinguishing(b, MethodStems, implied);
         if (!methodsA.SetEquals(methodsB))
+        {
+            return false;
+        }
+
+        if (agreedDish)
+        {
+            // Unless the two titles name different main ingredients, which a broad dish name cannot settle:
+            // beef tacos and chicken tacos are both tacos and are not one dinner. Only ingredients the
+            // normalizer recognises count, so that "Simple Veggie Bibimbap" against "Easy Bibimbap Bowl"
+            // -- which differ by adjectives -- still reads as one dish.
+            return !NameDifferentIngredients(a, b);
+        }
+
+        // No agreed dish, so a form word separates the two titles exactly as a method word does: a chicken
+        // rice and a chicken rice soup are different dinners, and so are a beef brisket and beef brisket
+        // tacos, where the brisket is a cut of meat rather than a dish that already comes in a tortilla.
+        var formsA = Distinguishing(a, DistinguisherStems, implied);
+        var formsB = Distinguishing(b, DistinguisherStems, implied);
+        if (!formsA.SetEquals(formsB))
         {
             return false;
         }
@@ -244,6 +347,65 @@ public static class RecipeDishConcept
         var union = a.Count + b.Count - shared;
         return union > 0 && (double)shared / union >= 0.55;
     }
+
+    /// <summary>
+    /// The method and form words of one title, minus any the dish itself implies. Stemmed, because the
+    /// tokens they are compared against are.
+    /// </summary>
+    private static HashSet<string> Distinguishing(
+        HashSet<string> tokens, HashSet<string> vocabulary, HashSet<string> implied) =>
+        tokens
+            .Where(vocabulary.Contains)
+            .Where(token => !implied.Contains(token))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// What a dish name already says about itself: the words of the name, and the cooking method the table
+    /// records for it. A publisher who repeats either is not describing a second dinner.
+    /// </summary>
+    private static HashSet<string> ImpliedWords(string dishName)
+    {
+        var implied = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var word in dishName.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            implied.Add(Stem(word));
+        }
+
+        // Every spelling of the method the table declares, because a title writes "stir-fried" where the
+        // table writes "fry" and no suffix rule connects the two.
+        foreach (var spelling in CulinaryWords.SpellingsOf(CuisineDishes.DeclaredMethod(dishName)))
+        {
+            implied.Add(spelling);
+        }
+
+        // The forms the dish's own carrier accounts for -- a tortilla dish is served wrapped whether or not
+        // the publisher writes the word. The table derives these from the dish's core ingredients.
+        foreach (var form in CuisineDishes.ImpliedForms(dishName))
+        {
+            implied.Add(Stem(form));
+        }
+
+        return implied;
+    }
+
+    /// <summary>
+    /// Do these two titles name different main ingredients? Only ingredients the normalizer recognises
+    /// count, and only where each title names one the other does not -- a title that merely says less is
+    /// the same dinner written up more briefly, not a different one.
+    /// </summary>
+    private static bool NameDifferentIngredients(HashSet<string> a, HashSet<string> b)
+    {
+        var onlyA = Ingredients(a.Except(b, StringComparer.OrdinalIgnoreCase));
+        var onlyB = Ingredients(b.Except(a, StringComparer.OrdinalIgnoreCase));
+        return onlyA.Count > 0 && onlyB.Count > 0 && !onlyA.Overlaps(onlyB);
+    }
+
+    private static HashSet<string> Ingredients(IEnumerable<string> tokens) =>
+        tokens
+            .Where(token => IngredientNormalizer.Shared.IsKnownConcept(token))
+            .Select(token => IngredientNormalizer.Shared.Normalize(token))
+            .Where(concept => concept.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     private static HashSet<string> Tokens(string? title)
     {
@@ -277,25 +439,7 @@ public static class RecipeDishConcept
     /// to make two spellings of one ingredient meet, and it never shortens a word below three letters,
     /// where trimming starts merging words that have nothing to do with each other.
     /// </summary>
-    private static string Stem(string token)
-    {
-        var value = token.ToLowerInvariant();
-        if (value.Length > 3 && value.EndsWith("es", StringComparison.Ordinal))
-        {
-            value = value[..^2];
-        }
-        else if (value.Length > 3 && value.EndsWith('s'))
-        {
-            value = value[..^1];
-        }
-
-        if (value.Length > 3 && (value.EndsWith('e') || value.EndsWith('y')))
-        {
-            value = value[..^1];
-        }
-
-        return value;
-    }
+    private static string Stem(string token) => CulinaryWords.Stem(token);
 
     /// <summary>
     /// Drops a trailing publisher credit -- "... - Jamie Oliver", "... | BBC Good Food" -- which names the

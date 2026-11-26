@@ -390,6 +390,7 @@ public sealed class RecipeCatalogServiceTests
                     NullLogger<SerperDiscoveryProvider>.Instance),
                 publisherPages,
                 normalizer,
+                new RecipeRankingService(normalizer),
                 new LlmQueryPlanner(
                     new HttpClient(),
                     Microsoft.Extensions.Options.Options.Create(new FoodAiOptions()),

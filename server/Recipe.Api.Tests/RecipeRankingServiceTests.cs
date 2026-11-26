@@ -50,10 +50,12 @@ public sealed class RecipeRankingServiceTests
                 new RecipeIngredient("to taste", "salt")
             ]);
 
-        // 67: everything the recipe needs is in the kitchen, so nothing is missing -- which is the point of
+        // 72: everything the recipe needs is in the kitchen, so nothing is missing -- which is the point of
         // the test -- but it leaves the bread unused. The bread is the basket's staple base, so the dish
         // suitability signal counts this as a dinner that does not build on what the customer has.
-        Assert.Equal(67, match.MatchPercentage);
+        // Utilisation 0.6 at 0.40, availability 1.0 at 0.25, suitability 0.4 at 0.20, and the cuisine term
+        // at its full 0.15 because this search asked for no cuisine.
+        Assert.Equal(72, match.MatchPercentage);
         Assert.Empty(match.MissingIngredients);
     }
 
@@ -113,9 +115,10 @@ public sealed class RecipeRankingServiceTests
         Assert.Equal(1, match.AvailableIngredientCount);
         Assert.Equal(1d, match.Coverage);
         Assert.Equal(0.5d, match.Availability);
-        // Utilisation 1.0 at 0.45, availability 0.5 at 0.30, suitability 1.0 at 0.25. The whole basket is
-        // used, nothing about the dish is in doubt, and half the recipe needs buying. See CalculateMatch.
-        Assert.Equal(85, match.MatchPercentage);
+        // Utilisation 1.0 at 0.40, availability 0.5 at 0.25, suitability 1.0 at 0.20, cuisine 1.0 at 0.15.
+        // The whole basket is used, nothing about the dish is in doubt, half the recipe needs buying, and no
+        // cuisine was asked for so that term is neutral. See CalculateMatch.
+        Assert.Equal(88, match.MatchPercentage);
         var missing = Assert.Single(match.MissingIngredients);
         Assert.Equal("Garlic", missing.Name);
         Assert.Equal(2, missing.Quantity);
@@ -144,8 +147,14 @@ public sealed class RecipeRankingServiceTests
         // the stuffed peppers using all three scores only 10 higher, which is inside the band where a
         // zero-shopping recipe is still allowed to lead.
         Assert.Equal("Chicken and onion", ranked[0].Title);
-        // 85: it uses two of the three basket items, needs no shopping, and nothing marks it a component.
-        Assert.Equal(85, ranked[0].IngredientMatch);
+        // The card's figure is what the customer has of this recipe, and they have all of it: chicken and
+        // onion, nothing to buy. That is what "ingredient match" says on the card and it is now what the
+        // field means.
+        Assert.Equal(100, ranked[0].IngredientMatch);
+        // 87 is the relevance score that ordered the batch: it uses two of the three basket items, needs
+        // no shopping, nothing marks it a component, and no cuisine was asked for so that term is neutral.
+        // Kept apart from the figure above, because the two answer different questions.
+        Assert.Equal(87, ranked[0].RelevanceScore);
         Assert.Empty(ranked[0].MissingIngredients!);
         Assert.Equal("feta cheese", Assert.Single(ranked[1].MissingIngredients!).Name);
     }
@@ -292,9 +301,13 @@ public sealed class RecipeRankingServiceTests
             mainIngredient: "chicken breast");
 
         Assert.Equal(chicken.Id, Assert.Single(ranked).Id);
-        // 66: it uses the chicken and the onion, and leaves the potato alone. The potato is the basket's
+        // 71: it uses the chicken and the onion, and leaves the potato alone. The potato is the basket's
         // staple base, so the dish suitability signal docks it for not building on what the customer has.
-        Assert.Contains("66% match", ranked[0].MatchReason);
+        Assert.Equal(71, ranked[0].RelevanceScore);
+        // What the customer is told is the two ingredient facts, never that relevance score. They have
+        // everything this recipe needs -- chicken and onion -- so the sentence says so.
+        Assert.Contains("You have 100% of what this recipe needs", ranked[0].MatchReason);
+        Assert.DoesNotContain("71%", ranked[0].MatchReason);
     }
 
     [Fact]
@@ -328,10 +341,18 @@ public sealed class RecipeRankingServiceTests
         Assert.Contains("\"imageRightsStatus\":\"VerifiedCommercial\"", json);
         Assert.Contains("\"availableIngredients\"", json);
         Assert.Contains("\"missingIngredients\"", json);
-        // The point of this test is that the number and its reason reach the wire together, whatever the
-        // number is: utilisation 1.0 at 0.45, availability 0.5 at 0.30, suitability 1.0 at 0.25.
-        Assert.Contains("\"ingredientMatch\":85", json);
-        Assert.Contains("\"matchReason\":\"85% match", json);
+        // The point of this test is that the numbers and their reason reach the wire together. The recipe
+        // needs salmon and lemon and the customer has the salmon, so half of what it needs: 50 on the
+        // card. The relevance score that ordered the batch is 88 -- utilisation 1.0 at 0.40, availability
+        // 0.5 at 0.25, suitability 1.0 at 0.20, and the cuisine term neutral at 0.15 because no cuisine
+        // was asked for -- and it travels under its own name, where nothing reads it as an ingredient
+        // figure.
+        Assert.Contains("\"ingredientMatch\":50", json);
+        Assert.Contains("\"relevanceScore\":88", json);
+        Assert.Contains("\"basketUsePercentage\":100", json);
+        Assert.Contains(
+            "\"matchReason\":\"You have 50% of what this recipe needs and it uses 100% of your ingredients",
+            json);
         Assert.Contains("\"imageProvider\":\"Wikimedia Commons\"", json);
         Assert.Contains("\"imageVerified\":true", json);
     }

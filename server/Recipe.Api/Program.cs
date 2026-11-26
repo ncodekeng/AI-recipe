@@ -35,6 +35,7 @@ builder.Services.AddSingleton<RecipeSafetyValidator>();
 builder.Services.AddSingleton<IngredientNormalizer>();
 builder.Services.AddSingleton<RecipeRankingService>();
 builder.Services.AddSingleton<RecipeSearchCache>();
+builder.Services.AddSingleton<CookingGuideStore>();
 builder.Services.AddSingleton<RecipePhotoCache>();
 builder.Services.AddSingleton<IngredientScanCache>();
 builder.Services.AddSingleton<IGroceryBasketService, DeliverooBasketService>();

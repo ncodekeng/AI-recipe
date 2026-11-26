@@ -264,7 +264,10 @@ public sealed class CuisineDishPlanningTests
     // alone cooks. A stir fry could be Thai or Chinese, so it says nothing.
     [InlineData("Easy Beef Tacos", "Mexican")]
     [InlineData("Pasta alla Sorrentina", "Italian")]
-    [InlineData("The Best Red Lentil Dahl", null)]
+    // "Dahl" was in this list as a title that gives nothing away, which was only true because the table
+    // held "dhal" and "daal" and not "dahl". A dahl is Indian however it is spelled; the spelling was the
+    // gap, and it cost an Indian basket three of its four slots on 26 November 2026.
+    [InlineData("The Best Red Lentil Dahl", "Indian")]
     [InlineData("Bibimbap (Korean Mixed Rice Bowl)", "Korean")]
     [InlineData("Chicken Stir Fry", null)]
     [InlineData("Weeknight Chicken Dinner", null)]

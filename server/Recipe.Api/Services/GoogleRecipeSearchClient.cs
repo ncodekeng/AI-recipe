@@ -31,6 +31,7 @@ public sealed class GoogleRecipeSearchClient(
     IRecipeDiscoveryProvider discovery,
     PublisherRecipePageClient publisherPages,
     IngredientNormalizer normalizer,
+    RecipeRankingService ranking,
     LlmQueryPlanner llmQueries,
     IOptions<RecipeCatalogOptions> options,
     IOptions<FoodAiOptions> foodAiOptions,
@@ -188,8 +189,36 @@ public sealed class GoogleRecipeSearchClient(
                 return Nothing();
             }
 
+            // "Cook with what I have" coming back empty is an ordinary answer, not an error: the customer
+            // asked a narrow question and the honest reply is that nothing found needs no shopping. The
+            // app shows that beside the results and offers the unfiltered search, so an error here would
+            // replace a useful screen with a red box.
+            if (request.OnlyUseAvailableIngredients)
+            {
+                return new RecipeGenerationResponse(
+                    [],
+                    "Google Search",
+                    Notice,
+                    "No recipe was found that needs nothing bought. Showing every practical match instead "
+                    + "is one tap away.");
+            }
+
+            // Which of the three ways a search can come back empty, because they need different answers
+            // from the customer. Pages were found and read in all three cases; what differs is why none
+            // of them is worth showing, and only the first is "nothing was readable".
+            //
+            // The cuisine case used to be filled with a recipe from the wrong kitchen rather than left
+            // empty -- a wrong answer is better than no answer, went the reasoning. It is not, when the
+            // customer can simply be told that the filter is what emptied the batch and offered the
+            // search without it.
             throw new RecipeSafetyException(
-                "No page found could be read as a recipe for what you have. PLATE will not invent one.");
+                collected.RejectedCuisine > 0 && !string.IsNullOrWhiteSpace(request.CuisinePreference)
+                    ? $"No {request.CuisinePreference} recipe could be verified for what you have. The pages "
+                      + "found were from other kitchens. Try searching without the cuisine filter."
+                    : collected.RejectedBelowFloor > 0
+                        ? "No recipe was found close enough to what you have to be worth cooking. Try "
+                          + "adding an ingredient, or removing a restriction."
+                        : "No page found could be read as a recipe for what you have. PLATE will not invent one.");
         }
 
         logger.LogInformation(
@@ -197,7 +226,10 @@ public sealed class GoogleRecipeSearchClient(
             + "read={Read} accepted={Accepted} acceptedFromImages={AcceptedFromImages} "
             + "rejectedListing={RejectedListing} rejectedSource={RejectedSource} rejectedSeen={RejectedSeen} "
             + "rejectedMainIngredient={RejectedMain} rejectedDuplicate={RejectedDuplicate} "
-            + "rejectedThin={RejectedThin}",
+            + "rejectedThin={RejectedThin} rejectedWeak={RejectedWeak} rejectedFamily={RejectedFamily} "
+            + "rejectedCuisine={RejectedCuisine} rejectedBelowFloor={RejectedBelowFloor} "
+            + "rejectedIncomplete={RejectedIncomplete} replaced={Replaced} relaxed={Relaxed} "
+            + "families={Families} weakest={Weakest}",
             batchesAlready + 1,
             queries.Count,
             candidates.Count,
@@ -210,9 +242,35 @@ public sealed class GoogleRecipeSearchClient(
             candidates.Count(candidate => alreadyShown.Contains(StableGuid(candidate.Url))),
             collected.RejectedMainIngredient,
             collected.RejectedDuplicate,
-            collected.RejectedThin);
+            collected.RejectedThin,
+            collected.RejectedWeak,
+            collected.RejectedFamily,
+            collected.RejectedCuisine,
+            collected.RejectedBelowFloor,
+            collected.RejectedIncomplete,
+            collected.Replaced,
+            collected.Relaxed,
+            DishFamily.DistinctFamilies(collected.Recipes.Select(recipe => recipe.Title)),
+            collected.Recipes.Count == 0 ? 0 : collected.Recipes.Min(recipe => Strength(recipe, request)));
 
-        return new RecipeGenerationResponse(collected.Recipes, "Google Search", Notice);
+        // A short batch says why it is short, in the notice the app shows above the results.
+        //
+        // The customer asked for four and is getting three, and that is a different thing from the search
+        // having failed, so it is stated rather than left looking like a thin result. Both reasons get a
+        // sentence, because they call for different things from the customer: a batch cut by the floor
+        // means the pages found were poor matches for this basket, and a batch short of candidates means
+        // there was nothing else readable to find. Measured on 26 November 2026 across three runs, the
+        // Eastern European basket was short for the second reason in two runs out of three and the first
+        // in the other -- and only the first had anything to say.
+        var shortBatchNotice = collected.Recipes.Count >= target
+            ? null
+            : collected.RejectedBelowFloor > 0
+                ? $"Showing {collected.Recipes.Count} of {target}: the other pages found were too far "
+                  + "from what you have to be worth cooking, and PLATE will not pad a batch out with them."
+                : $"Showing {collected.Recipes.Count} of {target}: that is every different dinner the "
+                  + "search could verify for these ingredients.";
+
+        return new RecipeGenerationResponse(collected.Recipes, "Google Search", Notice, shortBatchNotice);
     }
 
     /// <summary>
@@ -310,14 +368,84 @@ public sealed class GoogleRecipeSearchClient(
 
         var waveSize = Math.Clamp(_options.MaxConcurrentPageReads, 1, 10);
         var accepted = new List<RecipeSuggestion>();
+        var domains = new List<string>();
         var usedDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var pagesRead = 0;
         var rejectedMain = 0;
         var rejectedDuplicate = 0;
         var rejectedThin = 0;
+        var rejectedWeak = 0;
+        var rejectedFamily = 0;
+        var rejectedCuisine = 0;
+        var rejectedBelowFloor = 0;
+        var rejectedIncomplete = 0;
+        var replaced = 0;
+        var relaxed = 0;
         var acceptedFromImages = 0;
 
-        for (var offset = 0; offset < candidates.Count && accepted.Count < target; offset += waveSize)
+        // Pages turned down only for repeating a dish family already in the batch. Kept rather than
+        // discarded, because that rule is about which four results are best and is not worth returning
+        // three for: if the candidates run out, the strongest of these come back in below.
+        //
+        // Nothing else is held. A page from the wrong kitchen and a page below the absolute floor are
+        // both discarded outright, because neither may fill a batch under any circumstances -- which is
+        // what makes those two rules enforceable rather than preferences.
+        var held = new List<(RecipeSuggestion Recipe, string Domain, RecipeCandidateSource Source)>();
+
+        // How many of the accepted recipes are worth the customer's evening, and how many pages may be read
+        // chasing them.
+        //
+        // Measured on 26 November 2026 across the seventeen cuisine baskets: ten of the seventeen batches
+        // contained a result 30 or more points below their own best, four results scored under 30%, and the
+        // median search read 12 of the 36 candidates it had found. The weak result was never a choice
+        // between it and something better -- the loop stopped at the fourth acceptance and the other
+        // twenty-four candidates were never fetched. So a full batch is no longer the only reason to stop.
+        //
+        // The candidates are already in hand and cost nothing further to search for; reading more of them
+        // costs page fetches, which is why the budget is bounded and configurable. A strong batch still
+        // stops at the fourth page exactly as before, so the common case keeps the latency it had.
+        var floor = Math.Clamp(_options.StrongMatchPercentage, 0, 100);
+        var wantStrong = Math.Clamp(_options.MinimumStrongMatches, 0, target);
+
+        // The absolute floor, applied at the moment a page is examined rather than patched up afterwards.
+        //
+        // It used to be a repair: a weak result could be accepted and then swapped out at the end if a
+        // held-back page happened to be strong enough to justify breaking the diversity rule. That left
+        // the floor conditional on there being something to swap in, which is how a batch still went out
+        // with a 31 in it on 26 November 2026 while the report said nothing below 40 is ever shown. A bar
+        // that holds only when a replacement exists is not a bar. Now nothing below it is ever accepted,
+        // and a basket with only three recipes worth cooking returns three.
+        var shownMinimum = Math.Clamp(_options.MinimumShownPercentage, 0, floor);
+        var pageBudget = floor == 0 || wantStrong == 0
+            ? waveSize * 2
+            : Math.Clamp(_options.MaxPageReadsWhenWeak, waveSize, 60);
+
+        bool EnoughInHand() =>
+            accepted.Count >= target &&
+            (wantStrong == 0 || StrongCount() >= wantStrong || pagesRead >= pageBudget);
+
+        int StrongCount() => accepted.Count(recipe => Strength(recipe, request) >= floor);
+
+        int WeakestIndex(int bar)
+        {
+            var worst = -1;
+            var worstStrength = int.MaxValue;
+            for (var index = 0; index < accepted.Count; index++)
+            {
+                var strength = Strength(accepted[index], request);
+                if (strength < worstStrength)
+                {
+                    worst = index;
+                    worstStrength = strength;
+                }
+            }
+
+            // Only a result below the bar is worth displacing. Above it the batch is good enough and
+            // churning its last place for one more point would spend page reads for nothing.
+            return worstStrength < bar ? worst : -1;
+        }
+
+        for (var offset = 0; offset < candidates.Count && !EnoughInHand(); offset += waveSize)
         {
             var wave = candidates.Skip(offset).Take(waveSize).ToList();
             IReadOnlyList<PublisherPageRecipe>[] pages;
@@ -335,7 +463,11 @@ public sealed class GoogleRecipeSearchClient(
 
             pagesRead += wave.Count;
 
-            for (var i = 0; i < wave.Count && accepted.Count < target; i++)
+            // Every page in the wave is examined, including once the batch is full: a full batch is only
+            // still being read because it is weak, and the whole point is to find something better than
+            // its weakest result. Bounding this loop by accepted.Count made the pages be fetched and then
+            // thrown away unlooked-at, which cost the reads and bought nothing.
+            for (var i = 0; i < wave.Count; i++)
             {
                 var candidate = wave[i];
                 var page = BestRecipeOnPage(pages[i]);
@@ -355,14 +487,172 @@ public sealed class GoogleRecipeSearchClient(
                 // four publishers writing up the same slow-cooked brisket are four distinct URLs. One
                 // recipe per publisher for the same reason -- a page of results from one site reads as a
                 // thin search even when every dish on it differs.
+                //
+                // Membership is tested without claiming the domain, because a page examined here may still
+                // be turned down for being no better than what is already in hand, and a page that was not
+                // kept must not block the publisher that might yet supply a better one.
+                var domain = DomainOf(candidate.Url);
                 if (accepted.Any(existing => RecipeDishConcept.IsSameDish(existing.Title, page.Title)) ||
-                    !usedDomains.Add(DomainOf(candidate.Url)))
+                    usedDomains.Contains(domain))
                 {
                     rejectedDuplicate++;
                     continue;
                 }
 
-                accepted.Add(BuildSuggestion(candidate, page, request));
+                var suggestion = BuildSuggestion(candidate, page, request);
+
+                // A recipe whose publisher placed it in another kitchen is not what somebody who picked a
+                // cuisine asked for, however well it fits the basket. Only a stated cuisine counts as a
+                // mismatch; a page that states none is Unknown and goes on as normal.
+                //
+                // Discarded, not held: a batch is never filled out of this pile, so picking a cuisine can
+                // never produce a result from a different one.
+                if (CuisineFit.IsConfirmedMismatch(StandingOf(suggestion, request)))
+                {
+                    rejectedCuisine++;
+                    continue;
+                }
+
+                // And below the absolute floor nothing is worth a slot, whatever else recommends it.
+                // Discarded for the same reason: a short batch of recipes worth cooking is the honest
+                // answer, and the response says so.
+                if (Strength(suggestion, request) < shownMinimum)
+                {
+                    rejectedBelowFloor++;
+                    continue;
+                }
+
+                // "Cook with what I have" asked here rather than only after the search.
+                //
+                // The mode was a filter applied to the finished batch, and the batch is chosen on
+                // relevance, so it could only succeed by luck -- measured on 26 November 2026 it returned
+                // nothing at all, not for the client's three-item basket and not for a deliberately
+                // well-stocked thirty-two-item kitchen either. Four recipes picked for how much of the
+                // basket they use will almost always want one more thing bought.
+                //
+                // Asking while there are still candidates left is what makes the mode work: the search
+                // reads on through what it has already found, looking for the pages that need nothing,
+                // and the page budget bounds the cost. The promise itself is unchanged -- nothing
+                // non-pantry missing, and no ingredient line too mangled to judge.
+                if (request.OnlyUseAvailableIngredients && !NeedsNothingBought(suggestion, request))
+                {
+                    rejectedIncomplete++;
+                    continue;
+                }
+
+                if (accepted.Count < target)
+                {
+                    // One dinner per dish family. Deduplication has already removed the pages that are the
+                    // same recipe; this is the separate question of whether the batch is four different
+                    // things to cook. Measured on 26 November 2026 the client's basket passed dedup and
+                    // returned two quesadillas and two fajitas, because one title said BBQ and the other
+                    // did not.
+                    if (DishFamily.AlreadyRepresented(suggestion.Title, accepted.Select(item => item.Title)))
+                    {
+                        rejectedFamily++;
+                        held.Add((suggestion, domain, candidate.Source));
+                        continue;
+                    }
+
+                    accepted.Add(suggestion);
+                    domains.Add(domain);
+                    usedDomains.Add(domain);
+                    if (candidate.Source == RecipeCandidateSource.ImageSearch)
+                    {
+                        acceptedFromImages++;
+                    }
+
+                    // One line per acceptance, because the two new rules are about which four pages get
+                    // in, and a batch that reads wrong has to be attributable to the page that took the
+                    // slot rather than reasoned about from the four titles that survived.
+                    logger.LogInformation(
+                        "ACCEPTED {Position} at={Strength}% family={Family} standing={Standing} {Title}",
+                        accepted.Count,
+                        Strength(suggestion, request),
+                        DishFamily.Of(suggestion.Title) ?? "unknown",
+                        StandingOf(suggestion, request),
+                        suggestion.Title);
+
+                    continue;
+                }
+
+                // The batch is already full, so this page was only read because the batch is weak. It earns
+                // a place by being better than the weakest result in it, which is what makes reading on
+                // worth the fetch: the alternative is handing the customer a 27% because it happened to
+                // verify fourth.
+                var weakestIndex = WeakestIndex(floor);
+                if (weakestIndex < 0 || Strength(suggestion, request) <= Strength(accepted[weakestIndex], request))
+                {
+                    rejectedWeak++;
+                    continue;
+                }
+
+                // A stronger page that would leave the batch holding fewer different dinners is not an
+                // improvement to the batch. Swapping a weak gratin for a strong one is allowed, because
+                // the dinners in hand are unchanged; putting a second gratin in beside the first is not,
+                // however strong it is. See DishFamily.KeepsBatchAsDiverse for why this has to be counted
+                // rather than tested against the candidate alone.
+                if (!DishFamily.KeepsBatchAsDiverse(
+                        accepted.Select(item => (string?)item.Title),
+                        weakestIndex,
+                        suggestion.Title))
+                {
+                    rejectedFamily++;
+                    held.Add((suggestion, domain, candidate.Source));
+                    continue;
+                }
+
+                logger.LogInformation(
+                    "BATCH IMPROVED dropped={Dropped} at={Was}% for={Kept} at={Now}%",
+                    accepted[weakestIndex].Title,
+                    Strength(accepted[weakestIndex], request),
+                    suggestion.Title,
+                    Strength(suggestion, request));
+
+                usedDomains.Remove(domains[weakestIndex]);
+                accepted[weakestIndex] = suggestion;
+                domains[weakestIndex] = domain;
+                usedDomains.Add(domain);
+                replaced++;
+                if (candidate.Source == RecipeCandidateSource.ImageSearch)
+                {
+                    acceptedFromImages++;
+                }
+            }
+        }
+
+        // The candidates ran out before the batch filled, and the only pages turned down were turned down
+        // for repeating a dish family. The strongest of those is a better answer than a short batch, so
+        // the diversity rule relaxes here rather than earlier: by this point there is nothing else left
+        // to find, and two quesadillas beat three dinners.
+        //
+        // This is the one rule that relaxes. The absolute floor and the cuisine rule never do, because
+        // their pages were discarded as they were read -- there is nothing here to relax them with.
+        if (accepted.Count < target && held.Count > 0)
+        {
+            foreach (var candidate in held.OrderByDescending(item => Strength(item.Recipe, request)))
+            {
+                if (accepted.Count >= target)
+                {
+                    break;
+                }
+
+                if (accepted.Any(existing => RecipeDishConcept.IsSameDish(existing.Title, candidate.Recipe.Title)) ||
+                    !usedDomains.Add(candidate.Domain))
+                {
+                    continue;
+                }
+
+                logger.LogInformation(
+                    "BATCH RELAXED added={Title} at={Strength}% family={Family} standing={Standing}",
+                    candidate.Recipe.Title,
+                    Strength(candidate.Recipe, request),
+                    DishFamily.Of(candidate.Recipe.Title) ?? "unknown",
+                    StandingOf(candidate.Recipe, request));
+
+                accepted.Add(candidate.Recipe);
+                domains.Add(candidate.Domain);
+                relaxed++;
                 if (candidate.Source == RecipeCandidateSource.ImageSearch)
                 {
                     acceptedFromImages++;
@@ -371,8 +661,56 @@ public sealed class GoogleRecipeSearchClient(
         }
 
         return new Collected(
-            accepted, pagesRead, rejectedMain, rejectedDuplicate, rejectedThin, acceptedFromImages);
+            accepted, pagesRead, rejectedMain, rejectedDuplicate, rejectedThin,
+            rejectedWeak, rejectedFamily, rejectedCuisine, rejectedBelowFloor, rejectedIncomplete,
+            replaced, relaxed, acceptedFromImages);
     }
+
+    /// <summary>
+    /// What the cuisine evidence says about this recipe against what the customer asked for. Here rather
+    /// than after ranking, so the search can look for a replacement while it still has candidates left.
+    /// </summary>
+    private static CuisineStanding StandingOf(RecipeSuggestion recipe, GenerateRecipesRequest request) =>
+        CuisineFit.Assess(request.CuisinePreference, recipe.Cuisine, recipe.Title).Standing;
+
+    /// <summary>
+    /// What this recipe will score once it is ranked, computed here so the search can tell a strong result
+    /// from a weak one while it still has the chance to look for a better page.
+    ///
+    /// It calls the ranking service rather than estimating, so the number the floor is compared against is
+    /// the number the customer will see. That was the open limitation in the first attempt at judging a
+    /// batch: basket utilisation is worked out against the pantry after the search, so the provider was
+    /// left guessing from the verified count and the publisher's stated cuisine. It need not be -- the
+    /// basket and the recipe's ingredients are both in hand here, and the arithmetic is a pure function of
+    /// them.
+    /// </summary>
+    private int Strength(RecipeSuggestion recipe, GenerateRecipesRequest request) =>
+        Match(recipe, request).MatchPercentage;
+
+    /// <summary>
+    /// Can this recipe be cooked tonight without going out? Nothing non-pantry missing, and no ingredient
+    /// line so mangled that nobody can say whether it is missing.
+    ///
+    /// The second half matters as much as the first: a line that leaves no concept to compare against the
+    /// basket counts as neither available nor missing, so a recipe with one of them used to look complete.
+    /// Promising a customer they can cook now is exactly the claim that must not be made on a guess.
+    /// </summary>
+    private bool NeedsNothingBought(RecipeSuggestion recipe, GenerateRecipesRequest request)
+    {
+        var match = Match(recipe, request);
+        return match.MissingIngredients.Count == 0 && match.UnreadableIngredientCount == 0;
+    }
+
+    private RecipeMatch Match(RecipeSuggestion recipe, GenerateRecipesRequest request) =>
+        ranking.CalculateMatch(
+            request.Ingredients,
+            recipe.Ingredients,
+            request.MainIngredient,
+            recipe.PublisherCategory,
+            request.MealType,
+            request.CuisinePreference,
+            recipe.Cuisine,
+            recipe.Title);
 
     /// <summary>
     /// A page can describe several recipes. The one with the most ingredients stated is the one the page is
@@ -469,8 +807,9 @@ public sealed class GoogleRecipeSearchClient(
             IngredientMatch: 0,
             Tags: [],
             Ingredients: publisherPages.MapPublisherIngredients(page.IngredientLines),
-            // No steps on purpose: the method is the publisher's writing and is never copied. CookingGuideWriter
-            // adds PLATE's own guide after ranking, so nothing is written for a recipe nobody will see.
+            // No steps on purpose: the method is the publisher's writing and is never copied. PLATE's own
+            // guide is written when the customer opens the recipe, so nothing is written for the three
+            // they do not open. See CookingGuideOptions.DeferUntilRecipeOpened.
             Steps: [],
             Accent: AccentFor(title),
             SourceName: domain,
@@ -539,5 +878,24 @@ public sealed class GoogleRecipeSearchClient(
         int RejectedMainIngredient,
         int RejectedDuplicate,
         int RejectedThin,
+        /// <summary>Pages read after the batch was full that were no better than its weakest result.</summary>
+        int RejectedWeak,
+        /// <summary>Pages turned down for repeating a dish family already in the batch.</summary>
+        int RejectedFamily,
+        /// <summary>Pages whose publisher states a cuisine the customer did not ask for.</summary>
+        int RejectedCuisine,
+        /// <summary>Pages that scored below the absolute floor and so may never be shown.</summary>
+        int RejectedBelowFloor,
+        /// <summary>
+        /// Pages turned down in "Cook with what I have" because something they need is not in the kitchen,
+        /// or because a line of theirs could not be read well enough to say.
+        /// </summary>
+        int RejectedIncomplete,
+        /// <summary>Weak results displaced by a stronger page found by reading on.</summary>
+        int Replaced,
+        /// <summary>
+        /// Held-back pages admitted at the end because the candidates ran out and a short batch is worse.
+        /// </summary>
+        int Relaxed,
         int AcceptedFromImages);
 }

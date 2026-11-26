@@ -20,6 +20,60 @@ namespace Recipe.Api.Tests;
 public sealed class CookingGuideWriterTests
 {
     [Fact]
+    public void A_search_no_longer_writes_the_whole_batch()
+    {
+        // The latency fix the client asked for. Measured on 26 November 2026 a median search took 12.80
+        // seconds and this one call -- four guides at once -- was about nine of them, while a customer
+        // looking at the results screen can read none of its output. They open one recipe.
+        Assert.True(new CookingGuideOptions().DeferUntilRecipeOpened);
+        Assert.False(Writer(new CaptureHandler("{}")).WritesDuringSearch);
+    }
+
+    [Fact]
+    public void The_previous_behaviour_is_one_setting_away()
+    {
+        var eager = Writer(
+            new CaptureHandler("{}"),
+            new CookingGuideOptions { DeferUntilRecipeOpened = false });
+
+        Assert.True(eager.WritesDuringSearch);
+    }
+
+    [Fact]
+    public async Task One_recipe_opened_asks_for_one_guide_through_the_same_prompt()
+    {
+        // Not a second way of writing a guide: the same call, the same instructions, one dish in it. A
+        // customer who opens one recipe pays for one guide instead of four.
+        var handler = new CaptureHandler(ModelResponse(Guides((0, [
+            "Warm the tortillas in a dry pan, about 30 seconds a side.",
+            "Fry the beef over a high heat until browned, about 6 minutes.",
+            "Add the peppers and cook for 4 minutes until softened.",
+            "Fill the tortillas and serve at once.",
+        ]))));
+
+        var steps = await Writer(handler).WriteGuideAsync(Dish("Beef Tacos"), default);
+
+        Assert.Equal(4, steps.Count);
+        Assert.StartsWith("Warm the tortillas", steps[0], StringComparison.Ordinal);
+        Assert.Equal(1, handler.CallCount);
+        Assert.Contains("Beef Tacos", handler.Body, StringComparison.Ordinal);
+        // One dish asked about, not four.
+        Assert.DoesNotContain("\"id\":1", handler.Body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_failed_call_for_one_recipe_returns_no_steps_rather_than_an_error()
+    {
+        // The recipe's own facts came from the publisher and are worth showing without a method, exactly
+        // as in the batch path.
+        var handler = new CaptureHandler("service unavailable", HttpStatusCode.ServiceUnavailable);
+
+        var steps = await Writer(handler).WriteGuideAsync(Dish("Beef Tacos"), default);
+
+        Assert.Empty(steps);
+    }
+
+    [Fact]
     public async Task Writes_a_guide_for_a_dish_that_has_none()
     {
         var handler = new CaptureHandler(ModelResponse(Guides((0, [
@@ -189,7 +243,9 @@ public sealed class CookingGuideWriterTests
         Assert.Equal(RecipeDirectionsKinds.Unavailable, result.Recipes[0].DirectionsKind);
     }
 
-    private static CookingGuideWriter Writer(HttpMessageHandler handler) =>
+    private static CookingGuideWriter Writer(
+        HttpMessageHandler handler,
+        CookingGuideOptions? guide = null) =>
         new(
             new HttpClient(handler),
             Microsoft.Extensions.Options.Options.Create(new FoodAiOptions
@@ -200,6 +256,7 @@ public sealed class CookingGuideWriterTests
                     ApiKey = "test-key",
                     Deployment = "gpt-4.1-mini",
                 },
+                CookingGuide = guide ?? new CookingGuideOptions(),
             }),
             NullLogger<CookingGuideWriter>.Instance);
 

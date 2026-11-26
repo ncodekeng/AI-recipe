@@ -97,9 +97,17 @@ public sealed class RecipeCatalogService(
             var validateAndRankMs = stage.ElapsedMilliseconds;
 
             stage.Restart();
-            // After ranking, so nothing is paid for a recipe the customer never sees, and before the
-            // cache is stored, so a cached search is never served back without a method.
-            var guidedResponse = await cookingGuides.AddCookingGuidesAsync(rankedResponse, cancellationToken);
+            // After ranking, so nothing is paid for a recipe the customer never sees, and before the cache
+            // is stored, so a cached search is never served back without a method.
+            //
+            // Normally skipped entirely: the guides are now written one at a time when a recipe is opened,
+            // because this one call was about three quarters of a search and the customer on the results
+            // screen can read none of its output. See CookingGuideOptions.DeferUntilRecipeOpened. Safety
+            // validation is above and unaffected -- it has already run twice over the publisher's
+            // ingredient data, and a recipe that fails it is never returned at all.
+            var guidedResponse = cookingGuides.WritesDuringSearch
+                ? await cookingGuides.AddCookingGuidesAsync(rankedResponse, cancellationToken)
+                : rankedResponse;
             cache.Store(effectiveRequest, guidedResponse);
             var guidesMs = stage.ElapsedMilliseconds;
 
@@ -208,11 +216,66 @@ public sealed class RecipeCatalogService(
                 request.RecentlyShownRecipeIds,
                 request.OnlyUseAvailableIngredients,
                 request.MainIngredient,
-                request.MealType)
+                request.MealType,
+                request.CuisinePreference,
+                Math.Clamp(request.MaxRecipes, 3, 5),
+                // The same floor the Google search applies while it reads pages, applied again here so
+                // it also covers a cached batch and the retry pass. Only for that provider: the number
+                // was measured against its scoring and the other two have never been held to it.
+                _options.Provider.Trim().Equals("GoogleSearch", StringComparison.OrdinalIgnoreCase)
+                    ? _options.GoogleSearch.MinimumShownPercentage
+                    : 0)
             .ToList();
         var recipes = ranked
             .Take(Math.Clamp(request.MaxRecipes, 3, 5))
             .ToList();
+
+        // The arithmetic behind each number the customer is about to see. Four parts, each weighted, and
+        // nothing else: a result that looks wrong in the app can be accounted for from this line alone
+        // rather than reasoned about from the title.
+        foreach (var recipe in recipes)
+        {
+            var parts = ranking.CalculateMatch(
+                request.Ingredients,
+                recipe.Ingredients,
+                request.MainIngredient,
+                recipe.PublisherCategory,
+                request.MealType,
+                request.CuisinePreference,
+                recipe.Cuisine,
+                recipe.Title);
+            logger.LogInformation(
+                "RANKED relevance={Match}% = util {Util:F2}x0.40 + avail {Avail:F2}x0.25 "
+                + "+ suit {Suit:F2}x0.20 + cuisine {Cuisine:F2}x0.15 [{Standing}] "
+                + "shown: have={Have}% uses={Uses}% family={Family} missing={Missing} {Title}",
+                parts.MatchPercentage,
+                parts.BasketUtilisation,
+                parts.Availability,
+                parts.DishSuitability,
+                parts.CuisineFitScore,
+                parts.CuisineStanding,
+                parts.AvailabilityPercentage,
+                parts.BasketUsePercentage,
+                DishFamily.Of(recipe.Title) ?? "unknown",
+                parts.MissingIngredients.Count,
+                recipe.Title);
+        }
+
+        // The batch as a whole, on one line: how many different dinners it holds, and how the cuisine
+        // evidence fell. These are the two figures the client asked to see reported separately, and a
+        // measurement run reads them straight out of the log.
+        if (recipes.Count > 0)
+        {
+            logger.LogInformation(
+                "BATCH SHOWN recipes={Count} families={Families} cuisine={Cuisine} standings={Standings}",
+                recipes.Count,
+                DishFamily.DistinctFamilies(recipes.Select(recipe => recipe.Title)),
+                string.IsNullOrWhiteSpace(request.CuisinePreference) ? "any" : request.CuisinePreference,
+                string.Join(", ", recipes.Select(recipe =>
+                    string.IsNullOrWhiteSpace(recipe.CuisineStandingLabel)
+                        ? "not asked"
+                        : recipe.CuisineStandingLabel)));
+        }
 
         // Ranking drops a recipe whose main ingredient it cannot find in the ingredient list, and the
         // customer simply gets three results instead of four with nothing to explain it. Named here so a
@@ -229,14 +292,26 @@ public sealed class RecipeCatalogService(
                     .Select(recipe => $"{recipe.Title} [{string.Join(", ", recipe.Ingredients.Take(8).Select(ingredient => ingredient.Name))}]")));
         }
 
-        if (request.OnlyUseAvailableIngredients && recipes.Count == 0)
+        if (request.OnlyUseAvailableIngredients)
         {
+            // What this mode promises, in the words of the promise. A recipe here needs nothing bought
+            // except the store-cupboard staples -- salt, pepper, water, oil -- which are assumed to be in
+            // the kitchen and are the only exception. Said plainly because the alternative is a customer
+            // who starts cooking and finds out mid-recipe.
+            logger.LogInformation(
+                "AVAILABLE ONLY recipes={Count} of={Of} basket={Basket}",
+                recipes.Count,
+                response.Recipes.Count,
+                request.Ingredients.Count);
+
             return response with
             {
-                Recipes = [],
+                Recipes = recipes,
                 Notice = AppendNotice(
                     response.Notice,
-                    "No recipes found using only what you have.")
+                    recipes.Count == 0
+                        ? "No recipes found using only what you have."
+                        : "These need nothing bought beyond store-cupboard staples (salt, pepper, oil, water).")
             };
         }
 

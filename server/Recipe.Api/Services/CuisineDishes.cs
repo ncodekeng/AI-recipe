@@ -40,13 +40,25 @@ public static class CuisineDishes
     /// <param name="Meals">
     /// Meal types it suits. Empty means any. Used to avoid offering a breakfast for a dinner search.
     /// </param>
+    /// <param name="Form">
+    /// The general kind of dinner this dish is, where it is one instance of a kind the app already knows:
+    /// köttbullar and albondigas are both meatballs, a Lancashire hotpot is a stew, a vinegret is a salad.
+    ///
+    /// Declared rather than derived, and declared on very few dishes on purpose. It exists for dish-family
+    /// diversity, where the question is whether a batch holds four different dinners, and two meatball
+    /// write-ups do not become two dinners by being Swedish and Spanish. Deriving it from the name instead
+    /// -- "any dish whose name contains a form word" -- would have collapsed green curry, massaman curry
+    /// and korma into one dinner, which is a worse answer than the one being fixed. So each entry here is
+    /// a judgement about one dish, and the dishes without one keep their own name as their family.
+    /// </param>
     public sealed record Dish(
         string Name,
         string[]? Core = null,
         string[]? Also = null,
         string[]? Aliases = null,
         string? Method = null,
-        string[]? Meals = null)
+        string[]? Meals = null,
+        string? Form = null)
     {
         public string[] CoreIngredients => Core ?? [];
 
@@ -63,7 +75,8 @@ public static class CuisineDishes
         string[]? also = null,
         string[]? aliases = null,
         string? method = null,
-        string[]? meals = null) => new(name, core, also, aliases, method, meals);
+        string[]? meals = null,
+        string? form = null) => new(name, core, also, aliases, method, meals, form);
 
     public static readonly (string Cuisine, Dish[] Dishes)[] Table =
     [
@@ -87,7 +100,10 @@ public static class CuisineDishes
         ]),
         ("Indian", [
             D("curry", [], ["onion", "tomato"], method: "simmer"),
-            D("dal", ["lentil"], ["onion", "tomato"], ["dhal", "daal"], "simmer"),
+            // "dahl" measured on 26 November 2026: an Indian basket returned "The Best Red Lentil Dahl"
+            // and "Dahl with Roasted Tomatoes" beside "Quick and Easy Tomato Dal", and the two dahls were
+            // unrecognised dishes -- so one dinner counted as three and took three of the four slots.
+            D("dal", ["lentil"], ["onion", "tomato"], ["dhal", "daal", "dahl", "dhall"], "simmer"),
             D("tikka masala", ["chicken", "yogurt"], ["tomato"], method: "grill"),
             D("korma", ["chicken", "coconut milk"], ["onion"], method: "simmer"),
             D("rogan josh", ["lamb"], ["yogurt", "onion"], method: "braise"),
@@ -167,7 +183,10 @@ public static class CuisineDishes
             D("congee", ["rice"], ["spring onion", "egg"], method: "simmer", meals: ["Breakfast"]),
         ]),
         ("French", [
-            D("casserole", [], ["carrot", "onion"], method: "braise"),
+            // A casserole is a stew, which is what the form table now reads a bare casserole as. Declared
+            // here too, so that the table's own entry agrees with it: without this a "beef casserole"
+            // keyed to this dish and a "lamb hotpot" keyed to the British stew were two dinners.
+            D("casserole", [], ["carrot", "onion"], method: "braise", form: "stew"),
             D("gratin", ["potato", "double cream"], ["cheese"], ["gratin dauphinois"], "bake", ["Side"]),
             D("ratatouille", ["courgette", "aubergine"], ["tomato", "bell pepper"], method: "stew"),
             D("coq au vin", ["chicken", "mushroom"], ["carrot", "onion"], method: "braise"),
@@ -195,7 +214,8 @@ public static class CuisineDishes
             D("gigantes plaki", ["bean", "tomato"], ["onion"], method: "bake"),
             D("tortilla espanola", ["potato", "egg"], ["onion"], ["spanish omelette"], "fry"),
             D("gazpacho", ["tomato"], ["bell pepper", "bread"], method: "raw", meals: ["Soup"]),
-            D("albondigas", ["beef", "tomato"], ["bread"], ["spanish meatballs"], "simmer"),
+            D("albondigas", ["beef", "tomato"], ["bread"], ["spanish meatballs"], "simmer",
+                form: "meatballs"),
             D("stuffed peppers", ["bell pepper", "rice"], ["feta", "lamb"], ["gemista"], "bake"),
             D("imam bayildi", ["aubergine", "tomato"], ["onion"], method: "bake"),
             D("grilled sea bass", ["fish"], ["lemon", "olive oil"], method: "grill"),
@@ -241,7 +261,15 @@ public static class CuisineDishes
             D("fish and chips", ["fish", "potato"], ["plain flour"], method: "fry"),
             D("bubble and squeak", ["potato"], ["carrot", "onion"], method: "fry", meals: ["Breakfast"]),
             D("stew", [], ["carrot", "onion", "beef"], ["hotpot"], "braise"),
-            D("lancashire hotpot", ["lamb", "potato"], ["onion", "carrot"], method: "braise"),
+            // "lancashire hot pot" with a space, because publishers write it both ways and the table's
+            // lookup needs adjacent words: measured on 26 November 2026 a British basket returned
+            // "Lancashire hotpot" and "Lancashire Hot Pot (Using Leftover Lamb)" as two dishes.
+            // The form is a stew, because the table already reads a bare "hotpot" as the British stew:
+            // measured on 26 November 2026 a British basket returned "Lancashire hotpot" beside a
+            // "lighter lamb hotpot" and counted them as two dinners, one keyed to this entry and one to
+            // the stew above it.
+            D("lancashire hotpot", ["lamb", "potato"], ["onion", "carrot"],
+                ["lancashire hot pot"], "braise", form: "stew"),
             D("cauliflower cheese", ["broccoli", "cheddar"], ["double cream"], method: "bake", meals: ["Side"]),
             D("ploughmans", ["cheddar", "bread"], ["tomato"], method: "raw", meals: ["Lunch"]),
             D("cullen skink", ["fish", "potato"], ["onion"], method: "simmer", meals: ["Soup"]),
@@ -270,7 +298,15 @@ public static class CuisineDishes
         ("Eastern European", [
             D("borscht", ["beetroot"], ["carrot", "potato", "beef"], ["barszcz", "borsch"], "simmer", ["Soup"]),
             D("botwinka", ["beetroot"], ["potato", "egg"], ["young beet soup"], "simmer", ["Soup"]),
-            D("vinegret", ["beetroot", "potato"], ["carrot", "bean"], ["vinaigrette salad", "russian beet salad"], "boil", ["Salad", "Side"]),
+            // "vinaigrette beet" and "vinaigrette beetroot" are two-word aliases on purpose, and in that
+            // order on purpose. Measured on 26 November 2026 an Eastern European basket returned
+            // "Vinaigrette Beet Potato Salad" beside "Vinegret Beet Salad" -- one dinner under two
+            // spellings, counted as two. A bare "vinaigrette" alias would have called a French mustard
+            // dressing an Eastern European dish, and "beet salad with vinaigrette" does not match these,
+            // because the table's lookup needs the words adjacent and in sequence.
+            D("vinegret", ["beetroot", "potato"], ["carrot", "bean"],
+                ["vinaigrette salad", "russian beet salad", "vinaigrette beet", "vinaigrette beetroot"],
+                "boil", ["Salad", "Side"], form: "salad"),
             D("goulash", ["beef", "bell pepper"], ["onion", "potato"], ["gulyas"], "braise"),
             D("bigos", ["pork"], ["onion", "mushroom"], ["hunters stew"], "braise"),
             D("pierogi", ["potato", "cheese"], ["onion", "plain flour"], ["varenyky"], "boil"),
@@ -288,7 +324,14 @@ public static class CuisineDishes
             D("kasha with mushrooms", [], ["mushroom", "onion"], ["buckwheat kasha"], "simmer", ["Side"]),
         ]),
         ("Swedish", [
-            D("kottbullar", ["beef", "pork"], ["potato", "double cream"], ["swedish meatballs"], "fry"),
+            // Every spelling a publisher actually writes, and the form that keeps them together with the
+            // meatballs nobody attributes to a country. Measured on 26 November 2026 a Swedish basket
+            // returned "Swedish Meatballs" beside "Pork Meatballs in Cream Sauce" and counted two
+            // dinners: the first resolved to this dish and the second to the bare form word, so the two
+            // never met. The ö spellings are listed because the title lookup keeps any letter as itself,
+            // so the unaccented name alone never matched a publisher who wrote the word properly.
+            D("kottbullar", ["beef", "pork"], ["potato", "double cream"],
+                ["swedish meatballs", "köttbullar", "svenska köttbullar"], "fry", form: "meatballs"),
             D("pyttipanna", ["potato"], ["onion", "egg", "beef"], ["pytt i panna", "swedish hash"], "fry"),
             D("kalops", ["beef", "carrot"], ["onion", "potato"], ["swedish beef stew"], "braise"),
             D("gravlax", ["salmon"], ["lemon"], ["gravad lax"], "cure", ["Lunch", "Side"]),
@@ -494,6 +537,77 @@ public static class CuisineDishes
 
     public static bool IsShared(string dishName) => SharedDishNames.Contains(dishName);
 
+    /// <summary>
+    /// Form words a dish's own ingredients already account for.
+    ///
+    /// A dish built on tortillas is served wrapped whether or not the publisher writes the word: fajitas,
+    /// burritos and quesadillas are all tortilla dishes, so a title calling one of them a taco or a wrap is
+    /// describing it rather than naming a second dinner. Derived from the dish's core ingredients, so it
+    /// holds for any kitchen's tortilla or bread dish and not just the one that prompted it.
+    ///
+    /// Only the carriers where the form word genuinely adds nothing. A pasta dish is not excused the word
+    /// "soup", because pasta soup is a different dinner from pasta bake.
+    /// </summary>
+    private static readonly (string Carrier, string[] Forms)[] CarrierForms =
+    [
+        ("tortilla", ["taco", "wrap", "burrito"]),
+        ("bread", ["sandwich", "toastie"]),
+    ];
+
+    public static IReadOnlyList<string> ImpliedForms(string? dishName)
+    {
+        var dish = Find(dishName);
+        if (dish is null)
+        {
+            return [];
+        }
+
+        return CarrierForms
+            .Where(entry => dish.CoreIngredients.Contains(entry.Carrier, StringComparer.OrdinalIgnoreCase))
+            .SelectMany(entry => entry.Forms)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>
+    /// The cooking method the table records for a dish, or null when it records none. A publisher naming
+    /// the method a dish is defined by -- a stir-fried pad see ew -- is not describing a different dinner.
+    /// </summary>
+    public static string? DeclaredMethod(string? dishName) => Find(dishName)?.Method;
+
+    /// <summary>
+    /// The dinner this dish counts as, for deciding whether a batch holds four different ones: the general
+    /// kind where the table declares one, and the dish's own name otherwise.
+    ///
+    /// Null when the table does not hold the dish at all, which the caller reads as "no opinion" rather
+    /// than as a family of its own.
+    /// </summary>
+    public static string? FamilyOf(string? dishName)
+    {
+        var dish = Find(dishName);
+        return dish is null
+            ? null
+            : string.IsNullOrWhiteSpace(dish.Form) ? dish.Name : dish.Form;
+    }
+
+    /// <summary>
+    /// When in a meal this dish is eaten, as the table records it, or nothing where it records nothing.
+    ///
+    /// 61 of the 224 dishes declare this, among them 14 sides and 3 snacks. It is structured data about a
+    /// dish rather than a word read out of a title, which matters: the publisher's own recipeCategory is
+    /// the first source for telling a dinner from a component, and this is the second, for the many pages
+    /// that state no category at all.
+    /// </summary>
+    public static IReadOnlyList<string> MealTypesOf(string? dishName) =>
+        Find(dishName)?.MealTypes ?? [];
+
+    private static Dish? Find(string? dishName) =>
+        string.IsNullOrWhiteSpace(dishName)
+            ? null
+            : Table
+                .SelectMany(entry => entry.Dishes)
+                .FirstOrDefault(dish => dish.Name.Equals(dishName, StringComparison.OrdinalIgnoreCase));
+
     /// <summary>Which cuisine a dish came from. Only meaningful for a name one cuisine alone uses.</summary>
     public static string? CuisineOf(Dish dish) =>
         Table.FirstOrDefault(entry => entry.Dishes.Contains(dish)).Cuisine;
@@ -592,6 +706,46 @@ public static class CuisineDishes
             .Where(entry => padded.Contains($" {entry.Name} ", StringComparison.Ordinal))
             .OrderByDescending(entry => entry.Name.Length)
             .Select(entry => entry.Cuisine)
+            .FirstOrDefault();
+    }
+
+    /// <summary>
+    /// The dish a publisher's title names, as this table spells it, or null when the table does not know it.
+    ///
+    /// The difference from FromDishName is the answer, not the lookup: that returns which kitchen the dish
+    /// belongs to, for planning a query, and this returns the dish itself, for telling two write-ups of one
+    /// dinner apart. A regional alias resolves to the canonical name, which is the point -- a publisher who
+    /// wrote "lasagna" and one who wrote "lasagne" wrote the same dish, and no amount of word overlap or
+    /// stemming will say so, because the two spellings share no suffix rule.
+    ///
+    /// Shared names are kept here, unlike in FromDishName. A dish two kitchens both cook identifies the
+    /// dish perfectly well even though it cannot identify the kitchen; "curry" is useless for deciding
+    /// whether a page is Indian or Thai, and still tells you a curry is not a stew. The risk that comes
+    /// with it -- a broad name like "tacos" matching both a beef and a chicken write-up -- is not this
+    /// method's to solve, and is handled where the answer is used.
+    ///
+    /// Longest match wins, so "pad see ew" is read before "pad thai" would be, and "green curry" before
+    /// "curry".
+    /// </summary>
+    public static string? DishNameFrom(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return null;
+        }
+
+        // Stemmed on both sides, because a publisher writes "Fajita Tacos" where this table writes
+        // "fajitas", and raw substring matching misses by the one letter.
+        var padded = $" {string.Join(' ', CulinaryWords.StemAll(Letters(title)))} ";
+
+        return Table
+            .SelectMany(entry => entry.Dishes.SelectMany(dish =>
+                dish.RegionalAliases.Append(dish.Name).Select(name => (dish.Name, Alias: name))))
+            .Select(entry => (entry.Name, Stemmed: string.Join(' ', CulinaryWords.StemAll(entry.Alias))))
+            .Where(entry => entry.Stemmed.Length > 0)
+            .Where(entry => padded.Contains($" {entry.Stemmed} ", StringComparison.Ordinal))
+            .OrderByDescending(entry => entry.Stemmed.Length)
+            .Select(entry => entry.Name)
             .FirstOrDefault();
     }
 }

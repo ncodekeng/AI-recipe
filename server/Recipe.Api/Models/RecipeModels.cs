@@ -81,6 +81,16 @@ public sealed record RecipeSuggestion(
     string Difficulty,
     string Cuisine,
     int Servings,
+    /// <summary>
+    /// How much of what this recipe needs the customer already has, as a percentage of its non-pantry
+    /// ingredients. The customer-facing figure, and what the app shows on the card.
+    ///
+    /// It used to carry the internal relevance score instead, which is a weighted blend of basket use,
+    /// availability, dish suitability and cuisine fit. That meant a recipe the customer had 18% of was
+    /// labelled a 79% ingredient match -- true of its relevance to the basket, and not what the words on
+    /// the card said. The relevance score is still returned, as <see cref="RelevanceScore"/>, and is still
+    /// what orders the results.
+    /// </summary>
     int IngredientMatch,
     IReadOnlyList<string> Tags,
     IReadOnlyList<RecipeIngredient> Ingredients,
@@ -112,6 +122,20 @@ public sealed record RecipeSuggestion(
     int? PrepMinutes = null,
     int? CookMinutes = null,
     bool PublisherPageVerified = false,
+    /// <summary>
+    /// The internal relevance score that ordered this batch: basket use 0.40, availability 0.25, dish
+    /// suitability 0.20, cuisine fit 0.15. Returned so a result can be accounted for, never displayed as
+    /// an ingredient figure.
+    /// </summary>
+    int RelevanceScore = 0,
+    /// <summary>How much of the customer's basket this recipe uses, as a percentage.</summary>
+    int BasketUsePercentage = 0,
+    /// <summary>
+    /// What the cuisine evidence said, in the customer's words: "Cuisine match" when the publisher states
+    /// it, "In style" when only the dish says so, "Cuisine not stated" when nothing does. Empty when no
+    /// cuisine was chosen.
+    /// </summary>
+    string? CuisineStandingLabel = null,
     [property: JsonIgnore] string? PublisherImageCandidateUrl = null,
     /// <summary>
     /// The publisher's own schema.org recipeCategory, kept for ranking and not sent to the app. It is how a
@@ -138,6 +162,29 @@ public sealed record RecipeGenerationResponse(
     string Provider,
     string SafetyNote,
     string? Notice = null);
+
+/// <summary>
+/// Which recipe to write a cooking guide for, and nothing else.
+///
+/// It used to carry the title, the ingredients, the servings and the customer's restrictions, and the
+/// endpoint wrote a guide from whatever arrived. That made it a model with a public front door: any title
+/// and any ingredient list would do, and a caller could leave the restrictions out and have the guide
+/// screened against nothing.
+///
+/// The id is the whole request because the id is the only part the server issued. Every fact the guide is
+/// written from is the one the search recorded against this id, for this client. See CookingGuideStore.
+/// </summary>
+public sealed class CookingGuideRequest
+{
+    public Guid RecipeId { get; init; }
+}
+
+/// <param name="Steps">PLATE's own guide, or empty when none could be written.</param>
+public sealed record CookingGuideResponse(
+    Guid RecipeId,
+    IReadOnlyList<string> Steps,
+    string DirectionsKind,
+    string SafetyNote);
 
 public sealed class RecipePhotoLookupRequest
 {

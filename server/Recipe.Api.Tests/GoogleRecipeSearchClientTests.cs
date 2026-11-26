@@ -323,6 +323,355 @@ public sealed class GoogleRecipeSearchClientTests
             () => Run(pages.Keys, pages, Request("beef brisket")));
     }
 
+    [Fact]
+    public async Task A_weak_result_is_replaced_by_a_stronger_page_further_down_the_candidates()
+    {
+        // The client's report was three strong results and a 27%. The search had found 36 candidates and
+        // read 12 of them: the fourth acceptance ended the loop and the rest were never fetched. So a full
+        // batch that is weak now keeps reading, and a better page displaces the weakest result.
+        var basket = Request("beef brisket") with
+        {
+            Ingredients =
+            [
+                new IngredientInput("beef brisket", "1 kg"),
+                new IngredientInput("onion", "2"),
+                new IngredientInput("potato", "4"),
+                new IngredientInput("carrot", "3"),
+            ],
+        };
+
+        // Four dinners that use the brisket and nothing else in the basket, then one that uses all of it.
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage("Beef Brisket Curry", ThinBrisket),
+            ["https://b.test/2"] = RecipePage("Beef Brisket Ramen", ThinBrisket),
+            ["https://c.test/3"] = RecipePage("Beef Brisket Pie", ThinBrisket),
+            ["https://d.test/4"] = RecipePage("Beef Brisket Risotto", ThinBrisket),
+            ["https://e.test/5"] = RecipePage("Beef Brisket Hotpot", WholeBasketBrisket),
+        };
+
+        var fetched = new List<string>();
+        // The absolute floor is switched off here on purpose, so that this test is about the improvement
+        // rule and not about where these four fixtures happen to score. With the floor on they are all
+        // below it and the batch is three short, which is what the test below this one covers.
+        var response = await Run(pages.Keys, pages, basket, fetched, minimumShownPercentage: 0);
+
+        Assert.Equal(4, response.Recipes.Count);
+
+        // The strong page is in the batch and one of the weak four is not, which is the whole point: the
+        // batch improved rather than merely growing.
+        Assert.Contains(response.Recipes, recipe => recipe.Title == "Beef Brisket Hotpot");
+        Assert.Equal(4, response.Recipes.Select(recipe => recipe.Title).Distinct().Count());
+
+        // And it was only reached by reading past the fourth acceptance.
+        Assert.Contains("https://e.test/5", fetched);
+    }
+
+    [Fact]
+    public async Task A_strong_batch_stops_at_the_fourth_page_as_it_always_did()
+    {
+        // The cost control on the mechanism. A batch that is already good must not spend page reads
+        // looking for a fifth opinion, or every search pays for the weak ones.
+        var basket = Request("beef brisket") with
+        {
+            Ingredients = [new IngredientInput("beef brisket", "1 kg")],
+        };
+
+        var pages = Enumerable.Range(1, 12).ToDictionary(
+            index => $"https://host{index}.test/{index}",
+            index => RecipePage($"Beef Brisket {Forms[index % Forms.Length]} {index}", Brisket));
+
+        var fetched = new List<string>();
+        var response = await Run(pages.Keys, pages, basket, fetched);
+
+        Assert.Equal(4, response.Recipes.Count);
+
+        // One wave of six, not two. Every result clears the floor, so there is nothing to look for.
+        Assert.True(fetched.Count <= 6, $"read {fetched.Count} pages for a strong batch");
+    }
+
+    [Fact]
+    public async Task A_second_helping_of_the_same_dinner_is_turned_down_for_a_different_one()
+    {
+        // The client's basket came back as two quesadillas and two fajitas. Every one of those is a
+        // distinct recipe and deduplication was right to keep them, because one title says BBQ and the
+        // other does not. It is still two dinners, and the search has four slots to fill.
+        var basket = MexicanBasket;
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage("Ground Beef Quesadillas", Mexican, cuisine: "Mexican"),
+            ["https://b.test/2"] = RecipePage("Spiced BBQ Beef Quesadillas", Mexican, cuisine: "Mexican"),
+            ["https://c.test/3"] = RecipePage("Beef Fajitas", Mexican, cuisine: "Mexican"),
+            ["https://d.test/4"] = RecipePage("Slow Cooker Beef Tacos", Mexican, cuisine: "Mexican"),
+            ["https://e.test/5"] = RecipePage("Cheesy Beef Enchiladas", Mexican, cuisine: "Mexican"),
+        };
+
+        var response = await Run(pages.Keys, pages, basket);
+
+        Assert.Equal(4, response.Recipes.Count);
+        Assert.DoesNotContain(response.Recipes, recipe => recipe.Title == "Spiced BBQ Beef Quesadillas");
+        Assert.Equal(4, DishFamily.DistinctFamilies(response.Recipes.Select(recipe => recipe.Title)));
+    }
+
+    [Fact]
+    public async Task A_repeated_dinner_is_preferred_to_a_result_below_the_floor()
+    {
+        // Diversity first, but not at any price. Measured on 26 November 2026 the diversity rule filled
+        // an Eastern European basket's fourth slot with beetroot dumplings at 31, having turned down a
+        // second vinegret -- and a result that weak is the complaint the floor exists to answer.
+        //
+        // Three strong Mexican dishes, a second quesadilla that was turned down for repeating one, and a
+        // genuinely different dinner that uses almost none of the basket.
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage("Ground Beef Quesadillas", Mexican, cuisine: "Mexican"),
+            ["https://b.test/2"] = RecipePage("Beef Fajitas", Mexican, cuisine: "Mexican"),
+            ["https://c.test/3"] = RecipePage("Slow Cooker Beef Tacos", Mexican, cuisine: "Mexican"),
+            ["https://d.test/4"] = RecipePage("BBQ Beef Quesadillas", Mexican, cuisine: "Mexican"),
+            ["https://e.test/5"] = RecipePage("Beef Barley Soup", ThinBeefSoup),
+        };
+
+        // The two bars stated outright rather than left to the defaults, so the test is about the rule and
+        // not about where a particular recipe happens to score: nothing under 70 may be shown, and only a
+        // page of 75 or better is worth giving up a different dinner for. The soup uses the beef and
+        // nothing else; the quesadillas use the whole basket.
+        var response = await Run(
+            pages.Keys, pages, MexicanBasket,
+            strongMatchPercentage: 75,
+            minimumShownPercentage: 70);
+
+        Assert.Equal(4, response.Recipes.Count);
+        // The thin soup is a different dinner and is still not worth a slot: it falls below the bar for
+        // showing a result at all, which sits below the strong-match floor precisely so that this repair
+        // stays rare.
+        Assert.DoesNotContain(response.Recipes, recipe => recipe.Title == "Beef Barley Soup");
+        Assert.Contains(response.Recipes, recipe => recipe.Title == "BBQ Beef Quesadillas");
+    }
+
+    [Fact]
+    public async Task A_basket_that_only_cooks_one_dinner_still_returns_a_full_batch()
+    {
+        // The relaxation. Three results is a worse answer to the customer than two quesadillas, so the
+        // diversity rule gives way once there is genuinely nothing else to find.
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage("Ground Beef Quesadillas", Mexican, cuisine: "Mexican"),
+            ["https://b.test/2"] = RecipePage("BBQ Beef Quesadillas", Mexican, cuisine: "Mexican"),
+            ["https://c.test/3"] = RecipePage("Grilled Beef Quesadillas", Mexican, cuisine: "Mexican"),
+            ["https://d.test/4"] = RecipePage("Smoked Beef Quesadillas", Mexican, cuisine: "Mexican"),
+        };
+
+        var response = await Run(pages.Keys, pages, MexicanBasket);
+
+        Assert.Equal(4, response.Recipes.Count);
+    }
+
+    [Fact]
+    public async Task Cook_with_what_I_have_reads_on_for_a_recipe_that_needs_nothing_bought()
+    {
+        // The mode used to be a filter over the finished batch, and the batch is chosen on relevance, so
+        // it could only succeed by luck: measured live on 26 November 2026 it returned nothing at all,
+        // not for the client's three-item basket and not for a thirty-two-item kitchen either. Four
+        // recipes picked for how much of the basket they use will nearly always want one more thing.
+        //
+        // Here the first four pages each need something the kitchen has not got, and the fifth needs
+        // nothing. The search has to read past the fourth page to find it.
+        var basket = Request("beef") with
+        {
+            Ingredients =
+            [
+                new IngredientInput("beef", "500 g"),
+                new IngredientInput("onion", "2"),
+                new IngredientInput("potato", "4"),
+            ],
+            OnlyUseAvailableIngredients = true,
+        };
+
+        string[] needsShopping = ["500 g beef", "2 onions", "4 potatoes", "200 g chorizo"];
+        string[] needsNothing = ["500 g beef", "2 onions", "4 potatoes", "1 tsp salt"];
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage("Beef and Chorizo Stew", needsShopping),
+            ["https://b.test/2"] = RecipePage("Beef Chorizo Pie", needsShopping),
+            ["https://c.test/3"] = RecipePage("Chorizo Beef Curry", needsShopping),
+            ["https://d.test/4"] = RecipePage("Beef Chorizo Risotto", needsShopping),
+            ["https://e.test/5"] = RecipePage("Beef and Potato Hash", needsNothing),
+        };
+
+        var fetched = new List<string>();
+        var response = await Run(pages.Keys, pages, basket, fetched);
+
+        Assert.Equal("Beef and Potato Hash", Assert.Single(response.Recipes).Title);
+        Assert.Contains("https://e.test/5", fetched);
+    }
+
+    [Fact]
+    public async Task Cook_with_what_I_have_returns_nothing_rather_than_a_recipe_needing_shopping()
+    {
+        // And when nothing qualifies it says so plainly instead of raising an error, because a narrow
+        // question with no answer is an ordinary result: the app shows the message and offers the
+        // unfiltered search one tap away.
+        var basket = Request("beef") with
+        {
+            Ingredients = [new IngredientInput("beef", "500 g"), new IngredientInput("onion", "2")],
+            OnlyUseAvailableIngredients = true,
+        };
+
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage(
+                "Beef and Chorizo Stew", ["500 g beef", "2 onions", "200 g chorizo"]),
+        };
+
+        var response = await Run(pages.Keys, pages, basket);
+
+        Assert.Empty(response.Recipes);
+        Assert.Contains("needs nothing bought", response.Notice ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_page_whose_publisher_names_another_kitchen_is_turned_down()
+    {
+        // Picking Mexican and being shown a recipe its own publisher calls Indian is a wrong answer
+        // however well it fits the basket. The search turns it down while it still has candidates left to
+        // read, rather than ranking it low and handing it over anyway.
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage("Beef Madras", Mexican, cuisine: "Indian"),
+            ["https://b.test/2"] = RecipePage("Ground Beef Quesadillas", Mexican, cuisine: "Mexican"),
+            ["https://c.test/3"] = RecipePage("Beef Fajitas", Mexican, cuisine: "Mexican"),
+            ["https://d.test/4"] = RecipePage("Slow Cooker Beef Tacos", Mexican, cuisine: "Mexican"),
+            ["https://e.test/5"] = RecipePage("Cheesy Beef Enchiladas", Mexican, cuisine: "Mexican"),
+        };
+
+        var response = await Run(pages.Keys, pages, MexicanBasket);
+
+        Assert.Equal(4, response.Recipes.Count);
+        Assert.DoesNotContain(response.Recipes, recipe => recipe.Title == "Beef Madras");
+    }
+
+    [Fact]
+    public async Task A_wrong_kitchen_never_fills_a_batch_even_when_it_is_all_there_is()
+    {
+        // The other side of the same rule, and it used to go the other way: if the wrong cuisine was all
+        // there was, the customer got it and the card said which kitchen it came from. That is a wrong
+        // answer dressed as an answer -- somebody who picked Mexican and is handed a Madras has to work
+        // out for themselves that the filter is what went wrong.
+        //
+        // So the batch stays empty and the message says what happened and what to do about it. Nothing
+        // fills a batch out of the wrong kitchen, under any circumstances.
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage("Beef Madras", Mexican, cuisine: "Indian"),
+        };
+
+        var failure = await Assert.ThrowsAsync<RecipeSafetyException>(
+            () => Run(pages.Keys, pages, MexicanBasket));
+
+        Assert.Contains("Mexican", failure.Message, StringComparison.Ordinal);
+        Assert.Contains("without the cuisine filter", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_batch_comes_back_short_rather_than_padded_with_a_result_below_the_floor()
+    {
+        // The floor is absolute, which means it has to be allowed to cost a result. Three Mexican dinners
+        // that use the basket, and a fourth page that is a different dinner using almost none of it: the
+        // fourth is dropped and the customer gets three, with the response saying so.
+        //
+        // This is the behaviour the previous round got wrong. The floor was a repair applied at the end,
+        // so a weak result stayed whenever there was nothing to swap in -- and a batch went out with a 31
+        // in it while the report said nothing below 40 is shown.
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage("Ground Beef Quesadillas", Mexican, cuisine: "Mexican"),
+            ["https://b.test/2"] = RecipePage("Beef Fajitas", Mexican, cuisine: "Mexican"),
+            ["https://c.test/3"] = RecipePage("Slow Cooker Beef Tacos", Mexican, cuisine: "Mexican"),
+            ["https://d.test/4"] = RecipePage("Beef Barley Soup", ThinBeefSoup),
+        };
+
+        var response = await Run(
+            pages.Keys, pages, MexicanBasket,
+            strongMatchPercentage: 75,
+            minimumShownPercentage: 70);
+
+        Assert.Equal(3, response.Recipes.Count);
+        Assert.DoesNotContain(response.Recipes, recipe => recipe.Title == "Beef Barley Soup");
+        Assert.Contains("Showing 3 of", response.Notice ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("will not pad a batch out", response.Notice ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_floor_replacement_never_puts_a_second_helping_of_one_dinner_in_the_batch()
+    {
+        // The bug the client found after the last round: a French basket came back with two gratins even
+        // though the diversity rule was in place. The quality floor was swapping a weak result for a
+        // stronger page and excusing the page's family on the grounds that the result it displaced was
+        // excused -- which is right only when the displaced result is the one whose family is repeated.
+        //
+        // Here it is not. Three quesadillas would be the result of letting the strong second quesadilla
+        // displace the weak taco, so it must not: the batch would hold fewer dinners than before.
+        var pages = new Dictionary<string, string>
+        {
+            // Strong, and the first of its family.
+            ["https://a.test/1"] = RecipePage("Ground Beef Quesadillas", Mexican, cuisine: "Mexican"),
+            ["https://b.test/2"] = RecipePage("Beef Fajitas", Mexican, cuisine: "Mexican"),
+            ["https://c.test/3"] = RecipePage("Cheesy Beef Enchiladas", Mexican, cuisine: "Mexican"),
+            // The weakest result in the batch, and the only taco in it.
+            ["https://d.test/4"] = RecipePage("Beef Taco Soup", ThinBeefSoup, cuisine: "Mexican"),
+            // Strong enough to displace the soup, and a second quesadilla. It must not be let in.
+            ["https://e.test/5"] = RecipePage("BBQ Beef Quesadillas", Mexican, cuisine: "Mexican"),
+        };
+
+        var response = await Run(
+            pages.Keys, pages, MexicanBasket,
+            strongMatchPercentage: 75,
+            minimumShownPercentage: 10);
+
+        Assert.DoesNotContain(response.Recipes, recipe => recipe.Title == "BBQ Beef Quesadillas");
+        Assert.Equal(
+            response.Recipes.Count,
+            DishFamily.DistinctFamilies(response.Recipes.Select(recipe => recipe.Title)));
+    }
+
+    /// <summary>The client's own basket: beef, tortillas and peppers, Mexican, for dinner.</summary>
+    private static GenerateRecipesRequest MexicanBasket => Request("beef") with
+    {
+        Ingredients =
+        [
+            new IngredientInput("beef", "500 g"),
+            new IngredientInput("tortilla", "8"),
+            new IngredientInput("bell pepper", "2"),
+        ],
+        CuisinePreference = "Mexican",
+        MealType = "Dinner",
+    };
+
+    private static readonly string[] Mexican =
+        ["500 g beef mince", "8 tortillas", "2 bell peppers", "100 g cheddar", "1 onion"];
+
+    /// <summary>
+    /// Uses the beef and nothing else the customer has, needs a dozen things bought, and leaves the
+    /// tortillas in the cupboard. A different dinner from anything else in the batch, and a poor one.
+    /// </summary>
+    private static readonly string[] ThinBeefSoup =
+    [
+        "500 g beef shin", "2 litres beef stock", "100 g pearl barley", "2 parsnips", "1 swede",
+        "3 sticks celery", "1 leek", "2 bay leaves", "1 tbsp pearl couscous", "50 g kale",
+        "1 tsp caraway seeds", "100 ml red wine", "1 tbsp worcestershire sauce", "2 sprigs thyme",
+    ];
+
+    private static readonly string[] Forms =
+        ["Curry", "Stew", "Pie", "Ramen", "Hotpot", "Risotto", "Biryani", "Tagine"];
+
+    /// <summary>Uses the brisket and nothing else the customer has, so it scores low on the basket.</summary>
+    private static readonly string[] ThinBrisket =
+        ["1 kg beef brisket", "2 tbsp soy sauce", "1 star anise", "200 ml rice wine", "1 tsp sugar"];
+
+    /// <summary>Uses every item in the basket, so it scores high.</summary>
+    private static readonly string[] WholeBasketBrisket =
+        ["1 kg beef brisket", "2 onions", "4 potatoes", "3 carrots", "500 ml beef stock"];
+
     private static GenerateRecipesRequest ShowMore(RecipeGenerationResponse previous) =>
         Request("beef brisket") with
         {
@@ -360,7 +709,10 @@ public sealed class GoogleRecipeSearchClientTests
         List<string>? fetched = null,
         string listingTitle = "",
         List<string>? queriesSeen = null,
-        RecipeCandidateSource source = RecipeCandidateSource.WebSearch)
+        RecipeCandidateSource source = RecipeCandidateSource.WebSearch,
+        int strongMatchPercentage = 45,
+        int minimumShownPercentage = 40,
+        List<string>? logged = null)
     {
         var candidates = urls
             .Select(url => new RecipeCandidate(
@@ -384,7 +736,9 @@ public sealed class GoogleRecipeSearchClientTests
                 ResultsPerQuery = 10,
                 MaxPagesRead = 30,
                 MaxConcurrentPageReads = 6,
-                PageReadTimeoutSeconds = 10
+                PageReadTimeoutSeconds = 10,
+                StrongMatchPercentage = strongMatchPercentage,
+                MinimumShownPercentage = minimumShownPercentage
             },
             PublisherExtraction = new PublisherExtractionOptions { Enabled = true, MaxConcurrentRequests = 5 }
         });
@@ -401,6 +755,7 @@ public sealed class GoogleRecipeSearchClientTests
             new StubDiscovery(candidates, queriesSeen),
             publisherPages,
             new IngredientNormalizer(),
+            new RecipeRankingService(new IngredientNormalizer()),
             // No model is configured, so the planner is unavailable and planning stays deterministic --
             // which is what every test in this file is about.
             new LlmQueryPlanner(
@@ -409,7 +764,9 @@ public sealed class GoogleRecipeSearchClientTests
                 NullLogger<LlmQueryPlanner>.Instance),
             options,
             Microsoft.Extensions.Options.Options.Create(new FoodAiOptions()),
-            NullLogger<GoogleRecipeSearchClient>.Instance);
+            logged is null
+                ? NullLogger<GoogleRecipeSearchClient>.Instance
+                : new ListLogger<GoogleRecipeSearchClient>(logged));
 
         return await client.FindRecipesAsync(request, CancellationToken.None);
     }
@@ -428,13 +785,15 @@ public sealed class GoogleRecipeSearchClientTests
         IReadOnlyList<string> ingredients,
         string totalTime = "PT1H",
         string servings = "4",
-        string? image = null)
+        string? image = null,
+        string? cuisine = null)
     {
         var lines = string.Join(",", ingredients.Select(i => $"\"{i}\""));
         var imageField = image is null ? "" : $"\"image\":{{\"@type\":\"ImageObject\",\"url\":\"{image}\"}},";
+        var cuisineField = cuisine is null ? "" : $"\"recipeCuisine\":\"{cuisine}\",";
         return $$"""
             <html><head><script type="application/ld+json">
-            {"@context":"https://schema.org","@type":"Recipe","name":"{{title}}",{{imageField}}
+            {"@context":"https://schema.org","@type":"Recipe","name":"{{title}}",{{imageField}}{{cuisineField}}
              "totalTime":"{{totalTime}}","recipeYield":"{{servings}}",
              "recipeIngredient":[{{lines}}],
              "recipeInstructions":[{"@type":"HowToStep","text":"Publisher method is not copied."}]}
@@ -458,6 +817,21 @@ public sealed class GoogleRecipeSearchClientTests
             queriesSeen?.AddRange(queries);
             return Task.FromResult(candidates);
         }
+    }
+
+    /// <summary>Records the search's own log lines, which are how a batch's decisions are accounted for.</summary>
+    private sealed class ListLogger<T>(List<string> lines) : Microsoft.Extensions.Logging.ILogger<T>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            Microsoft.Extensions.Logging.LogLevel logLevel,
+            Microsoft.Extensions.Logging.EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter) => lines.Add(formatter(state, exception));
     }
 
     /// <summary>Serves a different page per URL, and records which ones were actually asked for.</summary>
