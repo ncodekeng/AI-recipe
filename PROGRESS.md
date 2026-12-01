@@ -1,6 +1,7 @@
 # PLATE — filter acceptance work in progress
 
-Handover for a fresh session. Nothing here is committed. **Do not reset the working tree.**
+Handover for a fresh session. Everything described here is committed on `v2`, ending with this handover's own
+commit, and not pushed. The release candidate is built and waiting for staging approval.
 
 Last updated: 1 December 2026. Available-only 422 resolved; discovery quality diagnosed, see A2/A3.
 French plus Salad resolved and verified live, see "French salads" under confirmed root causes.
@@ -15,7 +16,7 @@ Release candidate: see "Final acceptance" and "Known limitations at release".
 | Frontend tests | 362 passing |
 | Live acceptance | 8/10 hard cases, plus 5/5 release baskets, zero mandatory-filter violations |
 | Serper credits left | see "Budget" below |
-| Uncommitted | ~38 server files, 5 frontend files |
+| Uncommitted | nothing; `v2` is clean and not pushed |
 | Provider / planner | `GoogleSearch` / `Deterministic` |
 | Deployment | not authorised |
 
@@ -322,6 +323,33 @@ on a niçoise, and `verdict=Unknown` on a page stating no total — refused, bec
 
 A flagged meat hit on run 3 was my checker, not the API: it matched "mince" as a prefix of "minced fresh
 parsley". `FoodSafetyRules` compares whole words and was right.
+
+## Release candidate (1 December 2026)
+
+| | |
+|---|---|
+| Commits | `834b903` available-only planning, `dfb43e3` French salads and the notice |
+| Package | `.artifacts/azure/plate-base44-20261201.zip`, 1,660,900 bytes, 23 entries |
+| Package build id | `62c065724924` — what `/api/status` must report after deploying |
+| Frontend bundle | `assets/index-D1kVVtIr.js` — what the live page must reference afterwards |
+| Currently live | `assets/index-DG5f-IWu.js`, from `plate-base44-20261130c.zip`; its `/api/status` has no `buildId` field at all, so it predates `6c183bf` |
+| Rollback package | `.artifacts/azure/plate-base44-20261130c.zip` |
+| Frontend repo | `ncodekeng/plate-base44-fullstack` and `base44` both at `8f5156e`, tree clean, nothing to push |
+| Deployed | no — staging approval pending |
+
+Smoke-checked by running the package itself on 5071: `/api/status` reported `62c065724924` with the credit
+ceiling at 0 (unarmed, as a release must be), `/` served `no-cache, must-revalidate`, a client route deep
+link returned 200 through the SPA fallback, and a hashed asset served `public, max-age=31536000, immutable`.
+
+**The package was not built by `scripts/package-azure.ps1` unmodified.** A `dotnet` process from 27
+November still holds `server/Recipe.Api/bin/Release/net10.0/Recipe.Api.dll` — it is the 5050 instance,
+whose shutdown this session is not permitted to perform — so `dotnet publish` could not write its normal
+output path. The publish ran with `BaseOutputPath` redirected and then the script's own zip logic was
+reproduced step for step, including the forward-slash entry names. One consequence worth knowing: moving
+`BaseOutputPath` stops `bin/**` being excluded from the default item globs, so the first package picked up
+eight stale files under `bin/Debug` and `bin/Release`. They were removed and the package rebuilt; the
+verified zip has 23 entries and no `bin/` at all. **Stop the 5050 instance and re-run the script
+unmodified before the real release** if a byte-for-byte reproducible package matters.
 
 ## Known limitations at release
 
