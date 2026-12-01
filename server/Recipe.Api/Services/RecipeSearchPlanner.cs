@@ -111,7 +111,9 @@ public static class RecipeSearchPlanner
             // The cuisine's own dishes first, best fit for this basket leading. Naming the dish is what
             // finds the dish: "tacos beef pepper recipe" returns tacos, where "Mexican beef pepper stew
             // recipe" returns whatever happens to have Mexican in its title.
-            foreach (var dish in CuisineDishes.For(cuisine, concepts, request.MealType))
+            foreach (var dish in CuisineDishes.For(cuisine, concepts, request.MealType)
+                         .Where(dish => !request.OnlyUseAvailableIngredients ||
+                                        CanBeMadeFromBasket(dish, concepts, normalizer)))
             {
                 Add(queries, Compose(
                     CuisineWordFor(dish),
@@ -152,18 +154,40 @@ public static class RecipeSearchPlanner
             // into every cuisine's default dish. Those four come from four different kitchens and no
             // publisher has ever written a page about all of them. Asked separately -- nopales as Mexican,
             // gochujang as Korean, plantain as Caribbean -- each one reaches pages that exist.
+            // "Cook with what I have" asks about the ingredients, not about dishes the basket cannot make.
+            // Each meaningful ingredient on its own, which is what finds the plain preparations -- the ones
+            // that need nothing else -- without naming any dish.
+            if (request.OnlyUseAvailableIngredients)
+            {
+                foreach (var ingredient in request.Ingredients
+                             .Select(item => item.Name?.Trim() ?? string.Empty)
+                             .Where(name => name.Length > 0 && normalizer?.IsPantryStaple(name) != true)
+                             .Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    Add(queries, Compose(string.Empty, ingredient, "recipe", qualifiers));
+                }
+            }
+
             foreach (var (ingredient, kitchen) in SignaturePairs(request))
             {
-                var dish = CuisineDishes.For(kitchen, concepts, request.MealType).FirstOrDefault();
+                var dish = DishFor(kitchen, concepts, request, normalizer);
                 Add(queries, dish is null
                     ? Compose(kitchen, ingredient, "recipe", qualifiers)
                     : Compose(CuisineWordFor(dish, kitchen), dish.Name, ingredient, "recipe", qualifiers));
             }
 
             // Then the whole basket pushed into each kitchen, as before.
+            // Every kitchen tried with the whole basket -- except in available-only mode, where a kitchen
+            // that cannot make anything from the basket has nothing to contribute and its query would only
+            // find pages destined to be rejected.
             foreach (var option in Cuisines)
             {
-                var dish = CuisineDishes.For(option, concepts, request.MealType).FirstOrDefault();
+                var dish = DishFor(option, concepts, request, normalizer);
+                if (dish is null && request.OnlyUseAvailableIngredients)
+                {
+                    continue;
+                }
+
                 Add(queries, dish is null
                     ? Compose(option, subject, "recipe", qualifiers)
                     : Compose(
@@ -328,6 +352,48 @@ public static class RecipeSearchPlanner
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Can this dish be made from what the customer has, as far as the table knows?
+    ///
+    /// Only asked in "cook with what I have". Naming a dish is what finds it, so a dish the basket cannot
+    /// make is a query spent looking for pages that will be turned down: a basket of eggs, butter and salt
+    /// produced "frittata / curry / chilaquiles Eggs recipe" and every candidate was correctly rejected for
+    /// wanting bacon, cheese, milk or potatoes.
+    ///
+    /// Incomplete metadata is uncertain, not compatible. A dish the table records no core ingredients for
+    /// could need anything, and guessing in this mode means promising a customer they need buy nothing.
+    /// </summary>
+    private static bool CanBeMadeFromBasket(
+        CuisineDishes.Dish dish,
+        ISet<string> basketConcepts,
+        IngredientNormalizer? normalizer)
+    {
+        if (dish.CoreIngredients.Length == 0)
+        {
+            return false;
+        }
+
+        return dish.CoreIngredients.All(core =>
+            basketConcepts.Contains(core) ||
+            normalizer?.IsPantryStaple(core) == true);
+    }
+
+    /// <summary>
+    /// The dish this kitchen would make from the basket, or none when it cannot make one. The compatibility
+    /// test applies only in available-only mode, so every other search plans exactly as before.
+    /// </summary>
+    private static CuisineDishes.Dish? DishFor(
+        string cuisine,
+        ISet<string> concepts,
+        GenerateRecipesRequest request,
+        IngredientNormalizer? normalizer)
+    {
+        var dishes = CuisineDishes.For(cuisine, concepts, request.MealType);
+        return request.OnlyUseAvailableIngredients
+            ? dishes.FirstOrDefault(dish => CanBeMadeFromBasket(dish, concepts, normalizer))
+            : dishes.FirstOrDefault();
     }
 
     /// <summary>The basket's ingredients as normalizer concepts, for scoring which dishes fit.</summary>

@@ -32,6 +32,15 @@ public sealed partial class IngredientNormalizer
         ("tomato", ["cherry tomatoes", "plum tomatoes", "roma tomatoes", "chopped tomatoes", "tomatoes", "tomato"]),
         ("potato", ["baby potatoes", "new potatoes", "potatoes", "potato"]),
         ("carrot", ["carrots", "carrot"]),
+        // Salad vocabulary. The table could name no leaf, no olive and no bacon, so a French salad
+        // declaring them was dead weight: a core ingredient the normaliser cannot produce can never be
+        // matched. "olive oil" is two words and so still wins over "olive" on specificity.
+        ("lettuce", ["little gem lettuce", "romaine lettuce", "cos lettuce", "gem lettuce",
+            "mixed salad leaves", "salad leaves", "lettuce leaves", "lettuces", "lettuce"]),
+        ("olive", ["kalamata olives", "black olives", "green olives", "pitted olives", "olives", "olive"]),
+        ("bacon", ["smoked streaky bacon", "streaky bacon", "back bacon", "bacon rashers", "bacon rasher",
+            "bacon lardons", "lardons", "smoked bacon", "bacon"]),
+        ("celeriac", ["celeriacs", "celery root", "celeriac"]),
         ("broccoli", ["broccoli florets", "broccoli"]),
         ("spinach", ["baby spinach", "spinach leaves", "spinach"]),
         ("mushroom", ["button mushrooms", "chestnut mushrooms", "mushrooms", "mushroom"]),
@@ -247,6 +256,15 @@ public sealed partial class IngredientNormalizer
             return false;
         }
 
+        // A compound that is its own ingredient is not satisfied by owning the word it ends in. Having
+        // butter does not give you peanut butter, and the containment rule below said otherwise -- which on
+        // a nut allergy is the wrong direction to be wrong in. Checked both ways, because either side may
+        // be the compound.
+        if (IsOwnIngredient(pantry) != IsOwnIngredient(required))
+        {
+            return false;
+        }
+
         return pantry.Length >= 4 && required.Length >= 4 &&
                (ContainsPhrase(pantry, required) || ContainsPhrase(required, pantry));
     }
@@ -338,6 +356,23 @@ public sealed partial class IngredientNormalizer
     /// Is this an ingredient the concept table actually knows, rather than one that merely normalized to its
     /// own words? Used to spot a basket the dish table cannot reason about.
     /// </summary>
+    /// <summary>
+    /// Compounds that merely end in the name of something else. "Peanut butter" is not butter, "coconut
+    /// milk" is not milk, and "almond flour" is not flour -- a kitchen holding the second does not hold the
+    /// first, and the containment rule in Matches cannot tell them apart on its own.
+    /// </summary>
+    private static readonly string[] OwnIngredientCompounds =
+    [
+        "peanut butter", "almond butter", "cashew butter", "nut butter", "cocoa butter",
+        "coconut milk", "almond milk", "oat milk", "soy milk", "soya milk", "rice milk",
+        "coconut cream", "sour cream", "cream cheese", "almond flour", "coconut flour",
+        "corn flour", "cornflour", "rice flour", "fish sauce", "soy sauce", "oyster sauce",
+        "tomato puree", "garlic powder", "onion powder", "baking powder",
+    ];
+
+    private static bool IsOwnIngredient(string normalized) =>
+        OwnIngredientCompounds.Any(compound => ContainsPhrase(normalized, compound));
+
     public bool IsKnownConcept(string ingredient) => KnownConcepts.Contains(Normalize(ingredient));
 
     public IReadOnlyList<string> SelectRecipeSearchFocus(
