@@ -78,6 +78,23 @@ public sealed class AvailableOnlyEmptyBatchTests
             Validator().Validate(response, Request(diet: "Vegetarian")));
     }
 
+    [Theory]
+    [InlineData(0, 0, "No recipe was found that needs nothing bought.",
+        "No recipe was found that needs nothing bought.")]
+    [InlineData(0, 3, "Showing 3 of 4.",
+        "Showing 3 of 4. No recipes found using only what you have.")]
+    [InlineData(0, 0, "", "No recipes found using only what you have.")]
+    [InlineData(2, 2, "", "These need nothing bought beyond store-cupboard staples (salt, pepper, oil, water).")]
+    public void The_notice_explains_an_empty_result_once(int kept, int arrived, string incoming, string expected)
+    {
+        // Live, the customer read: "No recipe was found that needs nothing bought. Showing every practical
+        // match instead is one tap away. No recipes found using only what you have." Two layers each
+        // explaining the same empty batch. Nothing arrived and the search client already said so: its
+        // sentence stands alone. Recipes arrived and this filter emptied them: say so, because nothing
+        // upstream has.
+        Assert.Equal(expected, RecipeCatalogService.AvailableOnlyNotice(incoming, kept, arrived));
+    }
+
     private static GenerateRecipesRequest Request(string diet = "Anything") => new()
     {
         Ingredients = [new IngredientInput("eggs", "4"), new IngredientInput("butter", "20 g")],

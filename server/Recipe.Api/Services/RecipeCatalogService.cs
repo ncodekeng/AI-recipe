@@ -316,11 +316,7 @@ public sealed class RecipeCatalogService(
             return response with
             {
                 Recipes = recipes,
-                Notice = AppendNotice(
-                    response.Notice,
-                    recipes.Count == 0
-                        ? "No recipes found using only what you have."
-                        : "These need nothing bought beyond store-cupboard staples (salt, pepper, oil, water).")
+                Notice = AvailableOnlyNotice(response.Notice, recipes.Count, response.Recipes.Count)
             };
         }
 
@@ -496,6 +492,29 @@ public sealed class RecipeCatalogService(
                     ? $"No recipes could be confirmed to take {limit}. Try a longer time."
                     : $"Only recipes the publisher confirms take {limit} are shown, so there are fewer of them."),
         };
+    }
+
+    /// <summary>
+    /// What the customer reads after a "cook with what I have" search.
+    ///
+    /// Said once. The search client already explains an empty batch in this mode -- "No recipe was found
+    /// that needs nothing bought. Showing every practical match instead is one tap away." -- and this
+    /// layer appended its own sentence to it, so a live search ended with the same fact twice in one
+    /// notice. The second sentence is still needed when the batch arrived with recipes in it and this
+    /// filter is what emptied it, because then nothing upstream has said anything at all.
+    /// </summary>
+    public static string AvailableOnlyNotice(string? incoming, int kept, int arrived)
+    {
+        if (kept > 0)
+        {
+            return AppendNotice(
+                incoming,
+                "These need nothing bought beyond store-cupboard staples (salt, pepper, oil, water).");
+        }
+
+        return arrived == 0 && !string.IsNullOrWhiteSpace(incoming)
+            ? incoming!
+            : AppendNotice(incoming, "No recipes found using only what you have.");
     }
 
     private static string AppendNotice(string? current, string message) =>

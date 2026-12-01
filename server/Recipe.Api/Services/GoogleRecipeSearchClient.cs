@@ -269,6 +269,28 @@ public sealed class GoogleRecipeSearchClient(
             // empty -- a wrong answer is better than no answer, went the reasoning. It is not, when the
             // customer can simply be told that the filter is what emptied the batch and offered the
             // search without it.
+            // The counters, before the throw. The pipeline summary below is logged only on the way out
+            // with results, so an empty batch left no record of why it was empty -- which sent three
+            // separate investigations to read counters belonging to a different, successful search and
+            // conclude the message contradicted them. It never did.
+            logger.LogInformation(
+                "GOOGLE EMPTY read={Read} rejectedMainIngredient={Main} rejectedDuplicate={Duplicate} "
+                + "rejectedThin={Thin} rejectedCuisine={Cuisine} rejectedBelowFloor={Floor} "
+                + "rejectedIncomplete={Incomplete} rejectedCookingTime={Time} rejectedMealType={Meal} "
+                + "rejectedInstruction={Instruction} cuisine={Requested} mealType={RequestedMeal}",
+                collected.PagesRead,
+                collected.RejectedMainIngredient,
+                collected.RejectedDuplicate,
+                collected.RejectedThin,
+                collected.RejectedCuisine,
+                collected.RejectedBelowFloor,
+                collected.RejectedIncomplete,
+                collected.RejectedCookingTime,
+                collected.RejectedMealType,
+                collected.RejectedInstruction,
+                request.CuisinePreference,
+                request.MealType);
+
             throw new RecipeSafetyException(
                 collected.RejectedMealType > 0 && !string.IsNullOrWhiteSpace(request.MealType)
                     ? $"No {request.MealType.ToLowerInvariant()} could be verified for what you have. The "

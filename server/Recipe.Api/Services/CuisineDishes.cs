@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text;
+
 namespace Recipe.Api.Services;
 
 /// <summary>
@@ -201,6 +204,19 @@ public static class CuisineDishes
             D("pissaladiere", ["onion", "plain flour"], ["fish"], method: "bake"),
             D("steak frites", ["beef", "potato"], [], method: "fry"),
             D("omelette aux fines herbes", ["egg"], ["cheese"], method: "fry", meals: ["Breakfast"]),
+            // French salads. The list held fifteen French dishes and not one salad, so a page for a
+            // salade nicoise matched no French dish the table knew: with the publisher stating anything
+            // else -- Mediterranean, American, or just "Salad" -- CuisineFit read it as a confirmed
+            // mismatch and the batch for French plus Salad came back empty. These are the kitchen's own
+            // salads, recorded the way every other dish is.
+            D("salade nicoise", ["potato", "green bean", "egg"], ["tuna", "olive", "tomato", "lettuce"],
+                ["nicoise", "nicoise salad"], meals: ["Salad", "Lunch"], form: "salad"),
+            D("salade lyonnaise", ["lettuce", "egg"], ["bacon", "bread"],
+                ["lyonnaise salad"], meals: ["Salad", "Lunch"], form: "salad"),
+            D("celeri remoulade", ["celeriac"], ["lemon"],
+                ["celeriac remoulade"], meals: ["Salad"], form: "salad"),
+            D("carottes rapees", ["carrot"], ["lemon"],
+                ["grated carrot salad"], meals: ["Salad"], form: "salad"),
         ]),
         ("Mediterranean", [
             D("traybake", ["bell pepper", "courgette"], ["tomato", "chicken"], method: "roast"),
@@ -455,8 +471,32 @@ public static class CuisineDishes
     /// <summary>Is this an ingredient the knowledge base recognises as belonging somewhere?</summary>
     public static bool IsSignatureIngredient(string? ingredient) => CuisinesForIngredient(ingredient).Count > 0;
 
-    private static string Letters(string text) =>
-        new(text.ToLowerInvariant().Select(c => char.IsLetter(c) || char.IsWhiteSpace(c) ? c : ' ').ToArray());
+    /// <summary>
+    /// A title reduced to the letters this table is written in.
+    ///
+    /// Accents are folded away first. Every dish here is spelled without them -- pissaladiere, creme
+    /// brulee, salade nicoise -- while publishers spell them properly, and char.IsLetter is perfectly
+    /// happy with a cedilla, so "Salade Nicoise" matched the table and "Salade Nicoise" with its real
+    /// spelling did not. That is a comparison bug and not a judgement about the page: a dish the table
+    /// fails to recognise has no kitchen, and a page whose publisher states some other cuisine then reads
+    /// as a confirmed mismatch and is dropped.
+    /// </summary>
+    private static string Letters(string text)
+    {
+        var folded = text.ToLowerInvariant().Normalize(NormalizationForm.FormD);
+        var builder = new StringBuilder(folded.Length);
+        foreach (var character in folded)
+        {
+            if (CharUnicodeInfo.GetUnicodeCategory(character) == UnicodeCategory.NonSpacingMark)
+            {
+                continue;
+            }
+
+            builder.Append(char.IsLetter(character) || char.IsWhiteSpace(character) ? character : ' ');
+        }
+
+        return builder.ToString().Normalize(NormalizationForm.FormC);
+    }
 
     /// <summary>
     /// The dishes of one cuisine, best fit for this basket first.
@@ -500,6 +540,23 @@ public static class CuisineDishes
                 dish.MealTypes.Length == 0 ||
                 dish.MealTypes.Contains(mealType!.Trim(), StringComparer.OrdinalIgnoreCase)).ToArray()
             : dishes;
+
+        // Where the kitchen has dishes recorded as the shape asked for, those are the only ones named.
+        // Silence stays eligible above, which is what keeps a mostly-unlabelled table usable -- but once
+        // this kitchen's salads are known, spending a query on "cassoulet ... salad" buys a page the
+        // strict gate will refuse anyway. Measured on the French plus Salad plan, which asked about
+        // cassoulet and tartiflette in third and fourth place.
+        if (MealTypeFit.IsStrictDishForm(mealType))
+        {
+            var ofThatForm = candidates
+                .Where(dish => dish.MealTypes.Contains(mealType!.Trim(), StringComparer.OrdinalIgnoreCase))
+                .ToArray();
+            if (ofThatForm.Length > 0)
+            {
+                candidates = ofThatForm;
+            }
+        }
+
         if (candidates.Length == 0)
         {
             candidates = dishes;
