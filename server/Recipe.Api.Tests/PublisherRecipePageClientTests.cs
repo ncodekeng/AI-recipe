@@ -306,6 +306,44 @@ public sealed class PublisherRecipePageClientTests
         Assert.Equal(expected, SafePublisherHttpMessageHandler.IsPublicAddress(IPAddress.Parse(value)));
     }
 
+    [Fact]
+    public async Task A_hostile_ingredient_line_costs_that_line_and_not_the_page()
+    {
+        // The quantity patterns carry a wall-clock timeout, and an unhandled timeout used to abort the
+        // whole search from inside one line -- intermittently, which is how a loaded machine trips a 100ms
+        // budget. A line that defeats the pattern now degrades to the publisher's own words, which is the
+        // conservative direction: the allergen and dietary checks read the original text too, so nothing
+        // goes unexamined.
+        var hostile = "1" + new string(' ', 500) + "cup" + new string(' ', 500) + "of" + new string(' ', 500) + "peanuts";
+        var html = $$"""
+            <html><head><script type="application/ld+json">
+            {"@context":"https://schema.org","@type":"Recipe","name":"Brisket with Peanuts",
+             "totalTime":"PT45M","recipeYield":"4",
+             "recipeIngredient":["{{hostile}}","400 g beef brisket","2 cups (chopped, aaaaaaaaaaaaaaaaaaaa"],
+             "recipeInstructions":[{"@type":"HowToStep","text":"Publisher method is not copied."}]}
+            </script></head><body></body></html>
+            """;
+
+        var client = CreateClient(new PageHandler(html), "Development", allowTestImages: true);
+
+        var response = await client.EnrichAsync(
+            new RecipeGenerationResponse([Recipe("Brisket with Peanuts")], "Azure Web Search", "Safety"),
+            new GenerateRecipesRequest
+            {
+                Ingredients = [new IngredientInput("beef brisket", "400 g")],
+                MainIngredient = "beef brisket",
+            },
+            CancellationToken.None);
+
+        var recipe = Assert.Single(response.Recipes);
+        Assert.Equal(3, recipe.Ingredients.Count);
+        // The peanuts survive somewhere readable, so the safety checks can still see them.
+        Assert.Contains(recipe.Ingredients, item =>
+            item.Name.Contains("peanut", StringComparison.OrdinalIgnoreCase) ||
+            (item.OriginalText ?? string.Empty).Contains("peanut", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(recipe.Ingredients, item => item.Name.Contains("brisket", StringComparison.OrdinalIgnoreCase));
+    }
+
     private static PublisherRecipePageClient CreateClient(
         HttpMessageHandler handler,
         string environment = "Production",

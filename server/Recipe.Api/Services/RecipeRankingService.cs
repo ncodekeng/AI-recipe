@@ -21,7 +21,8 @@ public sealed class RecipeRankingService(IngredientNormalizer normalizer)
             .ToList();
         var statedRequired = requiredIngredients
             .Where(item => !string.IsNullOrWhiteSpace(item.Name))
-            .Where(item => !normalizer.IsPantryStaple(MatchText(item)))
+            // A publisher's line, so it is read as one -- see IsPantryStapleInRecipeLine.
+            .Where(item => !normalizer.IsPantryStapleInRecipeLine(MatchText(item)))
             .ToList();
         var meaningfulRequired = statedRequired
             .GroupBy(item => normalizer.Normalize(MatchText(item)), StringComparer.Ordinal)

@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Recipe.Api.Models;
 using Recipe.Api.Options;
+using Recipe.Api.Services;
 
 namespace Recipe.Api.Controllers;
 
@@ -9,7 +10,10 @@ namespace Recipe.Api.Controllers;
 [Route("api/status")]
 public sealed class StatusController(
     IOptions<FoodAiOptions> options,
-    IOptions<RecipeCatalogOptions> catalogOptions) : ControllerBase
+    IOptions<RecipeCatalogOptions> catalogOptions,
+    SerperCreditLedger ledger,
+    IOptions<FoodAiOptions> foodAiOptions,
+    IWebHostEnvironment environment) : ControllerBase
 {
     [HttpGet]
     public ActionResult<ServiceStatusResponse> Get()
@@ -39,6 +43,11 @@ public sealed class StatusController(
             provider,
             azureConfigured,
             recipeProvider,
-            recipeProviderConfigured));
+            recipeProviderConfigured,
+            ledger.Used,
+            ledger.Ceiling,
+            typeof(StatusController).Assembly.ManifestModule.ModuleVersionId.ToString("N")[..12],
+            environment.EnvironmentName,
+            foodAiOptions.Value.QueryPlanning.Mode));
     }
 }

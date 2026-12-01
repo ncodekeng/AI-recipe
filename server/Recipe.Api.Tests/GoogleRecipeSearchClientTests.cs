@@ -223,6 +223,180 @@ public sealed class GoogleRecipeSearchClientTests
     }
 
     [Fact]
+    public async Task A_page_over_the_chosen_time_is_turned_down_and_a_later_one_takes_its_slot()
+    {
+        // The point of asking during candidate evaluation rather than filtering the finished batch: the
+        // over-long page is skipped while there are still candidates left, so the search spends the rest
+        // of its page budget finding one that fits instead of simply returning less.
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage("Slow Braised Beef Brisket", Brisket, totalTime: "PT4H"),
+            ["https://b.test/2"] = RecipePage("Quick Beef Brisket Hash", Brisket, totalTime: "PT25M"),
+        };
+
+        var response = await Run(
+            pages.Keys,
+            pages,
+            Request("beef brisket", maxRecipes: 3) with { MaxCookingMinutes = 30 });
+
+        var recipe = Assert.Single(response.Recipes);
+        Assert.Equal("Quick Beef Brisket Hash", recipe.Title);
+        Assert.Equal(25, recipe.CookingMinutes);
+    }
+
+    [Fact]
+    public async Task A_page_that_states_no_time_is_turned_down_when_a_limit_was_chosen()
+    {
+        // Strict by instruction: unverifiable is not the same as acceptable. The app already labels these
+        // "See publisher for time", which is fine under Any time and useless under a limit.
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePageWithoutTiming("Beef Brisket, Timing Unstated", Brisket),
+            ["https://b.test/2"] = RecipePage("Beef Brisket Hash", Brisket, totalTime: "PT20M"),
+        };
+
+        var response = await Run(
+            pages.Keys,
+            pages,
+            Request("beef brisket", maxRecipes: 3) with { MaxCookingMinutes = 30 });
+
+        var recipe = Assert.Single(response.Recipes);
+        Assert.Equal("Beef Brisket Hash", recipe.Title);
+    }
+
+    [Fact]
+    public async Task A_page_that_states_no_time_is_kept_under_any_time()
+    {
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePageWithoutTiming("Beef Brisket, Timing Unstated", Brisket),
+        };
+
+        var response = await Run(
+            pages.Keys,
+            pages,
+            Request("beef brisket", maxRecipes: 3) with { MaxCookingMinutes = 0 });
+
+        var recipe = Assert.Single(response.Recipes);
+        Assert.Equal("Beef Brisket, Timing Unstated", recipe.Title);
+        Assert.Equal(0, recipe.CookingMinutes);
+    }
+
+    [Fact]
+    public async Task Every_supported_limit_turns_down_the_page_above_it()
+    {
+        // The whole selector, including the two the planner never puts in a query at all: above an hour it
+        // stops appending "under N minutes", so 2 and 4 hours were previously doing nothing whatsoever.
+        foreach (var (limit, overLimit) in new[] { (15, "PT16M"), (30, "PT31M"), (60, "PT61M"), (120, "PT121M"), (240, "PT241M") })
+        {
+            var pages = new Dictionary<string, string>
+            {
+                ["https://a.test/1"] = RecipePage("Beef Brisket, Too Long", Brisket, totalTime: overLimit),
+            };
+
+            // An empty batch is raised rather than returned, and the message has to name the time as the
+            // reason -- "no page could be read as a recipe" would be false of pages that read perfectly
+            // well and simply take too long.
+            var failure = await Assert.ThrowsAsync<RecipeSafetyException>(() => Run(
+                pages.Keys,
+                pages,
+                Request("beef brisket", maxRecipes: 3) with { MaxCookingMinutes = limit }));
+
+            Assert.Contains(
+                CookingTimeRules.Describe(limit),
+                failure.Message);
+        }
+    }
+
+    [Fact]
+    public async Task The_french_salad_basket_does_not_come_back_with_steak_frites()
+    {
+        // The reported fault, end to end. French and Salad, the client's basket, and the two pages that
+        // came back: a main course that uses the potatoes, and a salad. Steak frites passed every gate
+        // there was -- French, a whole dish, using the basket -- because nothing asked whether it was a
+        // salad.
+        var pages = new Dictionary<string, string>
+        {
+            ["https://bbcgoodfood.test/1"] = RecipePage(
+                "Next level steak frites",
+                ["beef sirloin", "maris piper potatoes", "butter"],
+                cuisine: "French",
+                category: "Main course"),
+            ["https://pamelasalzman.test/2"] = RecipePage(
+                "Green Bean and Basil Salad with Balsamic",
+                ["green beans", "cherry tomatoes", "basil", "romaine lettuce"],
+                cuisine: "French",
+                category: "Salad"),
+        };
+
+        var response = await Run(
+            pages.Keys,
+            pages,
+            Request("green beans", maxRecipes: 4) with { MealType = "Salad", CuisinePreference = "French" });
+
+        var recipe = Assert.Single(response.Recipes);
+        Assert.Equal("Green Bean and Basil Salad with Balsamic", recipe.Title);
+    }
+
+    [Fact]
+    public async Task A_side_salad_in_the_title_does_not_make_a_main_course_eligible()
+    {
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage(
+                "Roast Chicken with a Green Salad",
+                ["chicken", "green beans", "romaine lettuce"],
+                category: "Main course"),
+        };
+
+        var failure = await Assert.ThrowsAsync<RecipeSafetyException>(() => Run(
+            pages.Keys,
+            pages,
+            Request("green beans", maxRecipes: 4) with { MealType = "Salad" }));
+
+        Assert.Contains("salad", failure.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task A_main_course_salad_stays_eligible()
+    {
+        // Publishers routinely file a substantial salad as a main course. Keeping every category rather
+        // than the first one read is what makes this work.
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage(
+                "Warm Puy Lentil and Goat Cheese",
+                ["puy lentils", "green beans", "goat cheese"],
+                category: "Main Course; Salad"),
+        };
+
+        var response = await Run(
+            pages.Keys,
+            pages,
+            Request("green beans", maxRecipes: 4) with { MealType = "Salad" });
+
+        var recipe = Assert.Single(response.Recipes);
+        Assert.Equal("Warm Puy Lentil and Goat Cheese", recipe.Title);
+    }
+
+    [Fact]
+    public async Task An_occasion_does_not_need_the_publisher_to_name_it()
+    {
+        // Dinner is an occasion, and most pages state none. Nothing may be rejected for that alone.
+        var pages = new Dictionary<string, string>
+        {
+            ["https://a.test/1"] = RecipePage("Chicken and Leek Traybake", Brisket),
+        };
+
+        var response = await Run(
+            pages.Keys,
+            pages,
+            Request("beef brisket", maxRecipes: 3) with { MealType = "Dinner" });
+
+        Assert.Single(response.Recipes);
+    }
+
+    [Fact]
     public async Task A_pinboard_is_never_fetched()
     {
         // Image search finds these constantly, and each one would otherwise cost a page read to discover
@@ -699,10 +873,13 @@ public sealed class GoogleRecipeSearchClientTests
         ["https://d.test/4"] = RecipePage("Beef Brisket Ramen", Brisket),
     };
 
-    private static readonly string[] Brisket =
+    internal static readonly string[] Brisket =
         ["1 kg beef brisket", "2 onions", "500 ml beef stock", "1 tbsp tomato puree"];
 
-    private static async Task<RecipeGenerationResponse> Run(
+    // internal so the basket suite can drive the same stubbed pipeline rather than keep a second copy
+    // of it. Extracting the whole harness would mean editing a thousand-line file of passing tests for no
+    // behavioural gain.
+    internal static async Task<RecipeGenerationResponse> Run(
         IEnumerable<string> urls,
         IReadOnlyDictionary<string, string> pages,
         GenerateRecipesRequest request,
@@ -760,6 +937,7 @@ public sealed class GoogleRecipeSearchClientTests
             // which is what every test in this file is about.
             new LlmQueryPlanner(
                 new HttpClient(),
+                new IngredientNormalizer(),
                 Microsoft.Extensions.Options.Options.Create(new FoodAiOptions()),
                 NullLogger<LlmQueryPlanner>.Instance),
             options,
@@ -780,20 +958,43 @@ public sealed class GoogleRecipeSearchClientTests
         Servings = 4
     };
 
-    private static string RecipePage(
+    /// <summary>
+    /// A publisher page with no timing fields at all, which is common enough that the app has a label for
+    /// it. Under a chosen limit there is nothing to check the limit against.
+    /// </summary>
+    internal static string RecipePageWithoutTiming(string title, IReadOnlyList<string> ingredients)
+    {
+        var lines = string.Join(",", ingredients.Select(i => $"\"{i}\""));
+        return $$"""
+            <html><head><script type="application/ld+json">
+            {"@context":"https://schema.org","@type":"Recipe","name":"{{title}}",
+             "recipeYield":"4",
+             "recipeIngredient":[{{lines}}],
+             "recipeInstructions":[{"@type":"HowToStep","text":"Publisher method is not copied."}]}
+            </script></head><body></body></html>
+            """;
+    }
+
+    internal static string RecipePage(
         string title,
         IReadOnlyList<string> ingredients,
         string totalTime = "PT1H",
         string servings = "4",
         string? image = null,
-        string? cuisine = null)
+        string? cuisine = null,
+        string? category = null)
     {
         var lines = string.Join(",", ingredients.Select(i => $"\"{i}\""));
         var imageField = image is null ? "" : $"\"image\":{{\"@type\":\"ImageObject\",\"url\":\"{image}\"}},";
+        var categoryField = category is null
+            ? ""
+            : category.Contains(';')
+                ? $"\"recipeCategory\":[{string.Join(",", category.Split(';').Select(part => $"\"{part.Trim()}\""))}],"
+                : $"\"recipeCategory\":\"{category}\",";
         var cuisineField = cuisine is null ? "" : $"\"recipeCuisine\":\"{cuisine}\",";
         return $$"""
             <html><head><script type="application/ld+json">
-            {"@context":"https://schema.org","@type":"Recipe","name":"{{title}}",{{imageField}}{{cuisineField}}
+            {"@context":"https://schema.org","@type":"Recipe","name":"{{title}}",{{imageField}}{{cuisineField}}{{categoryField}}
              "totalTime":"{{totalTime}}","recipeYield":"{{servings}}",
              "recipeIngredient":[{{lines}}],
              "recipeInstructions":[{"@type":"HowToStep","text":"Publisher method is not copied."}]}

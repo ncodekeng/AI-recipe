@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging.Abstractions;
 using Recipe.Api.Models;
 using Recipe.Api.Services;
 
@@ -17,7 +18,7 @@ public sealed class RecipeSafetyValidatorTests
             string.Empty);
 
         Assert.Throws<RecipeSafetyException>(() =>
-            new RecipeSafetyValidator().Validate(response, new GenerateRecipesRequest
+            new RecipeSafetyValidator(NullLogger<RecipeSafetyValidator>.Instance).Validate(response, new GenerateRecipesRequest
             {
                 Ingredients = [new IngredientInput("lamb", "500 g")]
             }));
@@ -31,7 +32,7 @@ public sealed class RecipeSafetyValidatorTests
             "Edamam",
             string.Empty);
 
-        var result = new RecipeSafetyValidator().Validate(response, new GenerateRecipesRequest
+        var result = new RecipeSafetyValidator(NullLogger<RecipeSafetyValidator>.Instance).Validate(response, new GenerateRecipesRequest
         {
             Ingredients = [new IngredientInput("lamb", "500 g")]
         });
@@ -46,7 +47,7 @@ public sealed class RecipeSafetyValidatorTests
         var response = new RecipeGenerationResponse([recipe], "Untrusted provider", string.Empty);
 
         Assert.Throws<RecipeSafetyException>(() =>
-            new RecipeSafetyValidator().Validate(response, new GenerateRecipesRequest
+            new RecipeSafetyValidator(NullLogger<RecipeSafetyValidator>.Instance).Validate(response, new GenerateRecipesRequest
             {
                 Ingredients = [new IngredientInput("lamb", "500 g")]
             }));
@@ -63,7 +64,7 @@ public sealed class RecipeSafetyValidatorTests
         var response = new RecipeGenerationResponse([porkRecipe], "Azure Web Search", string.Empty);
 
         Assert.Throws<RecipeSafetyException>(() =>
-            new RecipeSafetyValidator().Validate(response, new GenerateRecipesRequest
+            new RecipeSafetyValidator(NullLogger<RecipeSafetyValidator>.Instance).Validate(response, new GenerateRecipesRequest
             {
                 Ingredients = [new IngredientInput("pork", "500 g")],
                 DietaryPreference = "Halal-style"

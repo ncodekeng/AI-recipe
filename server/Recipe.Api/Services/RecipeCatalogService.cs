@@ -60,7 +60,11 @@ public sealed class RecipeCatalogService(
                 cachedResponse,
                 effectiveRequest.ShowPhotos,
                 cancellationToken);
-            return cachedWithPhotos;
+            // Entries stored before these constraints were enforced are still in here, and the key alone
+            // cannot vouch for them.
+            return EnforceMealType(
+                EnforceCookingTime(cachedWithPhotos, effectiveRequest),
+                effectiveRequest);
         }
 
         try
@@ -209,6 +213,11 @@ public sealed class RecipeCatalogService(
         RecipeGenerationResponse response,
         GenerateRecipesRequest request)
     {
+        // Before ranking, so a recipe that cannot fit the chosen time never competes for a slot and never
+        // displaces one that does.
+        response = EnforceCookingTime(response, request);
+        response = EnforceMealType(response, request);
+
         var ranked = ranking
             .Rank(
                 response.Recipes,
@@ -376,6 +385,118 @@ public sealed class RecipeCatalogService(
         ImageVerified = false,
         ImageRightsStatus = RecipeImageRightsStatuses.Unavailable
     };
+
+    /// <summary>
+    /// The chosen cooking time, applied to a finished batch. GoogleRecipeSearchClient already turns these
+    /// down while it still has candidates left, which is what lets it look for a replacement; this is the
+    /// backstop that covers every other way a batch can reach the customer -- another provider, the retry
+    /// pass, and above all a cache hit, including entries stored before the limit was enforced at all.
+    ///
+    /// A short batch is the honest answer. The limit is never widened to fill it, so the notice says what
+    /// happened rather than leaving the customer to wonder why there are two results.
+    /// </summary>
+    /// <summary>
+    /// The chosen meal type, applied to a finished batch. GoogleRecipeSearchClient turns these down while
+    /// it still has candidates left, which is what lets it look for a replacement; this covers every other
+    /// route to the customer -- another provider, the retry pass, and a cache hit, including entries stored
+    /// before meal type was enforced at all.
+    /// </summary>
+    private RecipeGenerationResponse EnforceMealType(
+        RecipeGenerationResponse response,
+        GenerateRecipesRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.MealType) || response.Recipes.Count == 0)
+        {
+            return response;
+        }
+
+        var kept = new List<RecipeSuggestion>();
+        var dropped = new List<string>();
+        foreach (var recipe in response.Recipes)
+        {
+            var fit = MealTypeFit.Assess(request.MealType, recipe.PublisherCategory, recipe.Title);
+            if (fit.Accepted)
+            {
+                kept.Add(recipe);
+            }
+            else
+            {
+                dropped.Add($"{recipe.Title} [{MealTypeFit.Label(fit.Standing)}: {fit.Reason}]");
+            }
+        }
+
+        if (dropped.Count == 0)
+        {
+            return response;
+        }
+
+        logger.LogInformation(
+            "MEAL TYPE asked={Asked} kept={Kept} of={Of} dropped={Dropped}",
+            request.MealType,
+            kept.Count,
+            response.Recipes.Count,
+            string.Join(" | ", dropped));
+
+        var asked = request.MealType.Trim().ToLowerInvariant();
+        return response with
+        {
+            Recipes = kept,
+            Notice = AppendNotice(
+                response.Notice,
+                kept.Count == 0
+                    ? $"Nothing found could be confirmed as a {asked}. Try a different meal type, or Any."
+                    : $"Only dishes that are a {asked} are shown, so there are fewer of them."),
+        };
+    }
+
+    private RecipeGenerationResponse EnforceCookingTime(
+        RecipeGenerationResponse response,
+        GenerateRecipesRequest request)
+    {
+        if (request.MaxCookingMinutes <= 0 || response.Recipes.Count == 0)
+        {
+            return response;
+        }
+
+        var kept = new List<RecipeSuggestion>();
+        var dropped = new List<string>();
+        foreach (var recipe in response.Recipes)
+        {
+            var timing = CookingTimeRules.Assess(request.MaxCookingMinutes, recipe);
+            if (timing.Accepted)
+            {
+                kept.Add(recipe);
+            }
+            else
+            {
+                dropped.Add($"{recipe.Title} [prep={recipe.PrepMinutes} cook={recipe.CookMinutes} "
+                    + $"total={timing.TotalMinutes} {timing.Verdict}: {timing.Reason}]");
+            }
+        }
+
+        if (dropped.Count == 0)
+        {
+            return response;
+        }
+
+        logger.LogInformation(
+            "TIME LIMIT limit={Limit} kept={Kept} of={Of} dropped={Dropped}",
+            request.MaxCookingMinutes,
+            kept.Count,
+            response.Recipes.Count,
+            string.Join(" | ", dropped));
+
+        var limit = CookingTimeRules.Describe(request.MaxCookingMinutes);
+        return response with
+        {
+            Recipes = kept,
+            Notice = AppendNotice(
+                response.Notice,
+                kept.Count == 0
+                    ? $"No recipes could be confirmed to take {limit}. Try a longer time."
+                    : $"Only recipes the publisher confirms take {limit} are shown, so there are fewer of them."),
+        };
+    }
 
     private static string AppendNotice(string? current, string message) =>
         string.IsNullOrWhiteSpace(current) ? message : $"{current} {message}";

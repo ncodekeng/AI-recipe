@@ -73,6 +73,53 @@ public sealed class QueryPlanningOptions
     /// applied when a cuisine was actually chosen, and only when the publishers stated one.
     /// </summary>
     public double FallbackCuisineFraction { get; init; } = 0.5;
+
+    /// <summary>
+    /// Fewer different dinners than this fraction of the target counts as a weak batch. Two gratins and
+    /// two stews is the failure a customer notices first, and it is invisible to a count of recipes.
+    /// </summary>
+    public double FallbackFamilyFraction { get; init; } = 0.75;
+
+    /// <summary>
+    /// A batch whose best result scores below this is weak however many recipes it holds. Zero switches
+    /// the test off.
+    /// </summary>
+    public int FallbackMinimumTopRelevance { get; init; } = 60;
+
+    /// <summary>
+    /// What a million prompt tokens costs, in US dollars, for the configured deployment. A setting rather
+    /// than a constant because published prices change, vary by region and differ per model; a benchmark
+    /// reports whatever was configured rather than a number compiled in months earlier.
+    /// </summary>
+    public double PromptCostPerMillionUsd { get; init; } = 0.40;
+
+    /// <summary>What a million completion tokens costs, in US dollars. See above.</summary>
+    public double CompletionCostPerMillionUsd { get; init; } = 1.60;
+
+    /// <summary>
+    /// Keep an ingredient in the query even when the dish name implies it, where that ingredient is what
+    /// identifies the cuisine.
+    ///
+    /// The planner drops carrier bases -- tortilla, rice, pasta, bread -- because naming the dish was
+    /// thought to name them too: "tacos" implies a tortilla, so repeating it wastes a word. Measured on
+    /// 27 November 2026 that theory does not hold. The model planner, which keeps the tortilla, put a
+    /// genuine soft taco first in three trials of three; the deterministic planner, which drops it,
+    /// verified none at all -- while both discovered taco pages. The difference is which pages the search
+    /// returns, not whether tacos exist on the web.
+    ///
+    /// Off by default and under measurement. Which ingredients count is read from the same dish table
+    /// everything else uses, so nothing here is specific to one cuisine or one dish.
+    /// </summary>
+    public bool RetainSignatureIngredients { get; init; }
+
+    /// <summary>
+    /// Which carrier-base ingredients a dish query keeps: None, Signature, DishCore or All. See
+    /// RecipeSearchPlanner.CarrierRetention. None is what ships; the rest are under measurement.
+    ///
+    /// RetainSignatureIngredients above is the first version of this and means Signature. Where both are
+    /// set this wins, because it says more.
+    /// </summary>
+    public string CarrierRetention { get; init; } = "None";
 }
 
 public sealed class AzureOpenAiOptions

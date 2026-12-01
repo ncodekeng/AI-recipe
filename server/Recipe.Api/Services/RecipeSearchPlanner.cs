@@ -16,6 +16,30 @@ namespace Recipe.Api.Services;
 /// versions of the same slow-cooked joint. One query can only return one neighbourhood of the web.
 /// Several deliberately different queries are what produce several genuinely different dinners.
 /// </summary>
+/// <summary>
+/// Which ingredients a dish query keeps when the dish would normally be taken to imply them.
+///
+/// The planner drops carrier bases -- rice, pasta, potato, bread, tortilla -- on the theory that naming
+/// the dish names them too. Measured on 26 and 27 November 2026 that theory is wrong at least once:
+/// "tacos beef bell pepper" returns taco-flavoured stuffed peppers, while "tacos beef tortilla bell
+/// pepper" returns tacos. These are the ways of deciding when to keep the word, in order of how much of
+/// the dish table they reach.
+/// </summary>
+public enum CarrierRetention
+{
+    /// <summary>Drop every carrier base. The behaviour as it ships.</summary>
+    None,
+
+    /// <summary>Keep it when it identifies the chosen cuisine. One ingredient in the whole table: tortilla.</summary>
+    Signature,
+
+    /// <summary>Keep it when the dish being searched for is built on it. 78 of 224 dishes.</summary>
+    DishCore,
+
+    /// <summary>Keep it always. The simplest hypothesis, and the one with the most to lose.</summary>
+    All,
+}
+
 public static class RecipeSearchPlanner
 {
     // The cuisines the app offers, in the order its own picker lists them (src/lib/cuisines.js). Used to
@@ -62,12 +86,16 @@ public static class RecipeSearchPlanner
     /// rather than as "Mexican beef bread pepper stew". Without it the generic forms are used, which is what
     /// the plan did for every cuisine before.
     /// </param>
+    /// <param name="retention">
+    /// Which carrier-base ingredients a dish query keeps. See <see cref="CarrierRetention"/>.
+    /// </param>
     public static IReadOnlyList<string> Plan(
         GenerateRecipesRequest request,
         int maxQueries = 4,
         int skip = 0,
         IReadOnlyList<string>? searchFocus = null,
-        IngredientNormalizer? normalizer = null)
+        IngredientNormalizer? normalizer = null,
+        CarrierRetention retention = CarrierRetention.None)
     {
         var limit = Math.Clamp(maxQueries, 1, 8);
         var queries = new List<string>();
@@ -85,7 +113,12 @@ public static class RecipeSearchPlanner
             // recipe" returns whatever happens to have Mexican in its title.
             foreach (var dish in CuisineDishes.For(cuisine, concepts, request.MealType))
             {
-                Add(queries, Compose(CuisineWordFor(dish), dish.Name, SubjectFor(dish, subject, normalizer), "recipe", qualifiers));
+                Add(queries, Compose(
+                    CuisineWordFor(dish),
+                    dish.Name,
+                    SubjectFor(dish, subject, normalizer, cuisine, retention),
+                    "recipe",
+                    qualifiers));
             }
 
             // The generic forms stay, after the dishes rather than instead of them. They are what a later
@@ -133,7 +166,13 @@ public static class RecipeSearchPlanner
                 var dish = CuisineDishes.For(option, concepts, request.MealType).FirstOrDefault();
                 Add(queries, dish is null
                     ? Compose(option, subject, "recipe", qualifiers)
-                    : Compose(CuisineWordFor(dish, option), dish.Name, SubjectFor(dish, subject, normalizer), "recipe", qualifiers));
+                    : Compose(
+                        CuisineWordFor(dish, option),
+                        dish.Name,
+                        // The kitchen being tried is the one whose signature ingredients matter here.
+                        SubjectFor(dish, subject, normalizer, option, retention),
+                        "recipe",
+                        qualifiers));
             }
         }
 
@@ -191,6 +230,20 @@ public static class RecipeSearchPlanner
     private static string Qualifiers(GenerateRecipesRequest request)
     {
         var parts = new List<string>();
+
+        // "Cook with what I have" asks a narrower question than an ordinary search, and until now the
+        // planner never knew it had been asked: the queries for a basket of eggs, butter and salt were
+        // "frittata / curry / chilaquiles Eggs recipe breakfast", every one of which needs things the
+        // basket does not hold. Measured live on 1 December 2026: every candidate was rejected for
+        // genuinely missing milk, ham, bacon, potatoes or mushrooms -- correct rejections of pages the
+        // search should not have been looking for.
+        //
+        // One word, and only for this mode: it steers discovery toward dishes with short ingredient lists
+        // without touching the default plan, the ranking or the dish table.
+        if (request.OnlyUseAvailableIngredients)
+        {
+            parts.Add("simple");
+        }
 
         var mealType = request.MealType.Trim();
         if (mealType.Length > 0 && !mealType.Equals("Any", StringComparison.OrdinalIgnoreCase))
@@ -316,7 +369,12 @@ public static class RecipeSearchPlanner
     /// implies rice noodles -- so repeating it only crowds the query. The protein and the vegetables stay,
     /// because those are what make this basket's version of the dish.
     /// </summary>
-    private static string SubjectFor(CuisineDishes.Dish dish, string subject, IngredientNormalizer? normalizer)
+    private static string SubjectFor(
+        CuisineDishes.Dish dish,
+        string subject,
+        IngredientNormalizer? normalizer,
+        string cuisine,
+        CarrierRetention retention)
     {
         if (normalizer is null || subject.Length == 0)
         {
@@ -325,12 +383,65 @@ public static class RecipeSearchPlanner
 
         var kept = subject
             .Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .Where(word => !normalizer.IsCarrierBase(word))
+            .Where(word => !normalizer.IsCarrierBase(word) || Keeps(word, dish, cuisine, retention))
             .ToList();
 
         // Never strip the subject away entirely: a dish with nothing named beside it is a weaker query than
         // one that repeats a word.
         return kept.Count == 0 ? subject : string.Join(' ', kept);
+    }
+
+    /// <summary>
+    /// Whether a carrier base stays in the query for this dish.
+    ///
+    /// A word the dish's own name already contains is never repeated, whatever the mode: "pasta pasta
+    /// tomato" is not a better search than "pasta tomato", and the rule being tested is about words the
+    /// name leaves unsaid. That is the original intent of the suppression, kept; what is under test is
+    /// whether a dish name really says everything it is built on.
+    /// </summary>
+    private static bool Keeps(string word, CuisineDishes.Dish dish, string cuisine, CarrierRetention retention)
+    {
+        if (retention == CarrierRetention.None)
+        {
+            return false;
+        }
+
+        if (dish.Name.Contains(word, StringComparison.OrdinalIgnoreCase) ||
+            dish.RegionalAliases.Any(alias => alias.Contains(word, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        return retention switch
+        {
+            CarrierRetention.All => true,
+            CarrierRetention.DishCore =>
+                dish.CoreIngredients.Any(core => core.Equals(word, StringComparison.OrdinalIgnoreCase)),
+            CarrierRetention.Signature => IdentifiesTheCuisine(word, cuisine),
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// Whether this ingredient is one the chosen kitchen is built on. Read from the dish table, so it
+    /// answers for any cuisine the table knows and names none of them here.
+    /// </summary>
+    private static bool IdentifiesTheCuisine(string word, string cuisine)
+    {
+        var owners = CuisineDishes.CuisinesForIngredient(word);
+        if (owners.Count == 0)
+        {
+            return false;
+        }
+
+        // No cuisine chosen: an ingredient that identifies any kitchen is still the distinctive thing in
+        // the basket, and still the thing the customer will otherwise have bought for nothing.
+        if (cuisine.Length == 0 || cuisine.Equals("Surprise Me", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return owners.Any(owner => owner.Equals(cuisine, StringComparison.OrdinalIgnoreCase));
     }
 
     private static void Add(List<string> queries, string query)

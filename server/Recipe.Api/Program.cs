@@ -76,6 +76,9 @@ builder.Services.AddHttpClient<LlmQueryPlanner>(client =>
 // Discovery through Serper. A short timeout on purpose: this step exists to be fast, and a slow search
 // provider should be dropped and worked around rather than allowed to stretch the whole request. The
 // per-query deadline inside the provider is shorter still.
+// A spending guard for benchmark runs, off unless a ceiling is configured.
+builder.Services.AddSingleton<SerperCreditLedger>();
+
 builder.Services.AddHttpClient<SerperDiscoveryProvider>(client =>
 {
     var endpoint = builder.Configuration["RecipeCatalog:GoogleSearch:Endpoint"];
@@ -127,13 +130,63 @@ if (allowedClientOrigins.Length > 0)
     app.UseCors("PlateClient");
 }
 
+// RecipeCatalog:GoogleSearch:MaxTotalCredits caps what one process may spend at Serper. Zero is no cap.
+//
+// It is a fuse for a benchmark run, not a quota, and it must never become one by accident in production:
+// the count is process-local and never resets, so a ceiling reached there would fail every later search
+// until someone restarted the app -- and the restart would silently hand back a full allowance. So it is
+// refused outright in Production unless somebody says, in configuration, that they meant it.
+{
+    var ceiling = builder.Configuration.GetValue<int>("RecipeCatalog:GoogleSearch:MaxTotalCredits");
+    var allowedInProduction = builder.Configuration
+        .GetValue<bool>("RecipeCatalog:GoogleSearch:AllowCreditCeilingInProduction");
+    if (ceiling > 0 && app.Environment.IsProduction() && !allowedInProduction)
+    {
+        app.Logger.LogError(
+            "SERPER BUDGET a ceiling of {Ceiling} credits is configured but ignored in Production. It is a "
+            + "benchmark fuse: the count never resets, so it would fail every search once spent. Set "
+            + "RecipeCatalog:GoogleSearch:AllowCreditCeilingInProduction to use it deliberately.",
+            ceiling);
+    }
+    else if (ceiling > 0)
+    {
+        app.Services.GetRequiredService<SerperCreditLedger>().Begin(ceiling);
+        app.Logger.LogWarning(
+            "SERPER BUDGET ceiling set to {Ceiling} credits for this process. Process-local, never reset, "
+            + "and cleared by a restart.",
+            ceiling);
+    }
+}
+
 app.MapControllers();
 
 if (Directory.Exists(app.Environment.WebRootPath))
 {
+    // index.html names the content-hashed bundles, so it must never be cached. Served cacheable, a browser
+    // keeps yesterday's copy, asks for yesterday's /assets/* by name, and a deployment looks like it did
+    // nothing at all -- which is exactly how the 30 November deploy appeared from outside until the page was
+    // fetched with a cache-busting query. The hashed files themselves are safe to keep forever, because a
+    // new build gives them new names.
+    var webAssets = new StaticFileOptions
+    {
+        OnPrepareResponse = served =>
+        {
+            var headers = served.Context.Response.Headers;
+            if (served.File.Name.EndsWith(".html", StringComparison.OrdinalIgnoreCase))
+            {
+                headers.CacheControl = "no-cache, must-revalidate";
+            }
+            else if (served.Context.Request.Path.StartsWithSegments("/assets"))
+            {
+                headers.CacheControl = "public, max-age=31536000, immutable";
+            }
+        },
+    };
+
     app.UseDefaultFiles();
-    app.UseStaticFiles();
-    app.MapFallbackToFile("index.html");
+    app.UseStaticFiles(webAssets);
+    // The fallback serves index.html for every client route, so it needs the same no-cache treatment.
+    app.MapFallbackToFile("index.html", webAssets);
 }
 
 app.Run();

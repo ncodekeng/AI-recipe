@@ -56,6 +56,24 @@ public sealed class RecipeSearchCacheTests
     }
 
     [Fact]
+    public void Cache_does_not_cross_different_cooking_time_limits()
+    {
+        // The limit is enforced on the batch, so a batch gathered for "any time" must never be served back
+        // to someone who asked for 30 minutes. The key already carried MaxCookingMinutes; this pins it,
+        // because the enforcement now depends on it.
+        var cache = CreateCache(new RecipeCacheOptions
+        {
+            Enabled = true,
+            ProviderPermissionConfirmed = true
+        });
+        cache.Store(Request(["lamb"]) with { MaxCookingMinutes = 0 }, Response());
+
+        Assert.False(cache.TryGet(Request(["lamb"]) with { MaxCookingMinutes = 30 }, out _));
+        Assert.False(cache.TryGet(Request(["lamb"]) with { MaxCookingMinutes = 240 }, out _));
+        Assert.True(cache.TryGet(Request(["lamb"]) with { MaxCookingMinutes = 0 }, out _));
+    }
+
+    [Fact]
     public void Cache_does_not_cross_different_recent_recipe_history()
     {
         var cache = CreateCache(new RecipeCacheOptions

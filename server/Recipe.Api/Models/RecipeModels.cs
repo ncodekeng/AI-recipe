@@ -34,8 +34,14 @@ public sealed record GenerateRecipesRequest
     public string MainIngredient { get; init; } = string.Empty;
 
     // Zero means that the user selected "Unlimited".
+    //
+    // The default was 45, which was harmless while nothing enforced the limit and is a trap now that
+    // something does: a request that simply omits the field would be capped at 45 minutes by nobody's
+    // choice, and strict enforcement turns that into "reject every page that does not state its time".
+    // The selector's own default is Unlimited, so an unstated limit is no limit. A limit is never
+    // silently relaxed; it is not silently imposed either.
     [Range(0, 240)]
-    public int MaxCookingMinutes { get; init; } = 45;
+    public int MaxCookingMinutes { get; init; }
 
     [Range(1, 12)]
     public int Servings { get; init; } = 2;

@@ -153,7 +153,8 @@ public sealed class SerperImageDiscoveryTests
         var provider = new SerperDiscoveryProvider(
             new HttpClient(handler) { BaseAddress = new Uri("https://google.serper.dev/") },
             options,
-            NullLogger<SerperDiscoveryProvider>.Instance);
+            new SerperCreditLedger(),
+                NullLogger<SerperDiscoveryProvider>.Instance);
 
         var candidates = await provider.DiscoverAsync(
             ["rack of lamb recipe", "rack of lamb dinner recipe"],

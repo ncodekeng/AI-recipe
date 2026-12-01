@@ -47,7 +47,13 @@ internal static partial class FoodSafetyRules
     private static readonly string[] MeatTerms =
     [
         "chicken", "beef", "pork", "lamb", "turkey", "duck", "bacon", "ham", "prosciutto",
-        "pancetta", "sausage", "sausages", "gelatin", "gelatine", "lard"
+        "pancetta", "sausage", "sausages", "gelatin", "gelatine", "lard",
+        // A publisher names the cut far more often than the animal, and the list named only animals. A
+        // live search for a vegetarian returned "Steak, courgette & summer bean salad" whose ingredients
+        // read "250g sirloin or rump steaks": no word in the list above appears in that line.
+        "steak", "steaks", "sirloin", "rump", "ribeye", "rib eye", "brisket", "mince", "minced meat",
+        "veal", "venison", "rabbit", "goose", "goat meat", "mutton", "oxtail", "liver", "kidneys",
+        "chorizo", "salami", "pepperoni", "pastrami", "meatball", "meatballs", "poultry"
     ];
 
     private static readonly string[] FishAndSeafoodTerms =
@@ -97,29 +103,29 @@ internal static partial class FoodSafetyRules
             var terms = AllergenTerms.TryGetValue(canonical, out var mapped)
                 ? mapped
                 : [allergen.Trim()];
-            AddMatches(normalizedText, terms, canonical, conflicts);
+            AddMatches(normalizedText, terms, canonical, conflicts, FreeOfSubjects(canonical));
         }
 
         var preference = dietaryPreference.Trim();
         if (preference.Equals("Vegan", StringComparison.OrdinalIgnoreCase))
         {
-            AddMatches(normalizedText, AnimalProductTerms, "Vegan", conflicts);
+            AddMatches(normalizedText, AnimalProductTerms, "Vegan", conflicts, "animal", "meat", "dairy");
         }
         else if (preference.Equals("Vegetarian", StringComparison.OrdinalIgnoreCase))
         {
-            AddMatches(normalizedText, MeatTerms.Concat(FishAndSeafoodTerms), "Vegetarian", conflicts);
+            AddMatches(normalizedText, MeatTerms.Concat(FishAndSeafoodTerms), "Vegetarian", conflicts, "meat");
         }
         else if (preference.Equals("Pescatarian", StringComparison.OrdinalIgnoreCase))
         {
-            AddMatches(normalizedText, MeatTerms, "Pescatarian", conflicts);
+            AddMatches(normalizedText, MeatTerms, "Pescatarian", conflicts, "meat");
         }
         else if (preference.Equals("Gluten-free", StringComparison.OrdinalIgnoreCase))
         {
-            AddMatches(normalizedText, AllergenTerms["Gluten cereals"], "Gluten-free", conflicts);
+            AddMatches(normalizedText, AllergenTerms["Gluten cereals"], "Gluten-free", conflicts, "gluten", "wheat");
         }
         else if (preference.Equals("Dairy-free", StringComparison.OrdinalIgnoreCase))
         {
-            AddMatches(normalizedText, AllergenTerms["Milk"], "Dairy-free", conflicts);
+            AddMatches(normalizedText, AllergenTerms["Milk"], "Dairy-free", conflicts, "dairy", "milk");
         }
         else if (preference.Equals("Halal-style", StringComparison.OrdinalIgnoreCase))
         {
@@ -149,20 +155,97 @@ internal static partial class FoodSafetyRules
         return conflicts.Order(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
+    /// <summary>
+    /// What a publisher writes when a line is deliberately free of something: "gluten-free pasta",
+    /// "dairy free spread", "no egg", "meat-free mince". Normalisation has already turned the hyphen into
+    /// a space, so these are plain phrases.
+    ///
+    /// Read per line and never across the recipe, which is what keeps it safe: "gluten-free pasta" on one
+    /// line does not excuse plain flour on the next, so a recipe carrying both still conflicts. A line
+    /// that says "not gluten free" is not a claim of freedom and is left alone.
+    /// </summary>
+    private static bool DeclaresFreeOf(string normalizedLine, string subject)
+    {
+        foreach (var phrase in new[]
+                 {
+                     $"{subject} free", $"free from {subject}", $"free of {subject}",
+                     $"no {subject}", $"without {subject}",
+                 })
+        {
+            if (!ContainsPhrase(normalizedLine, phrase))
+            {
+                continue;
+            }
+
+            // "not gluten free" and "contains gluten" are the opposite claim.
+            if (ContainsPhrase(normalizedLine, $"not {phrase}") || ContainsPhrase(normalizedLine, $"contains {subject}"))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// A term counts as a conflict unless the very line it appears on says the line is free of the thing.
+    ///
+    /// "pasta" is in the gluten list, correctly -- ordinary pasta is wheat. Without this, a recipe calling
+    /// for gluten-free pasta was judged a gluten conflict and the whole batch was dropped for the person
+    /// who most needed it. Removing pasta from the list would have been the wrong repair: it would let
+    /// ordinary pasta through for everyone.
+    /// </summary>
     private static void AddMatches(
         IReadOnlyList<string> normalizedText,
         IEnumerable<string> terms,
         string restriction,
-        ISet<string> conflicts)
+        ISet<string> conflicts,
+        params string[] freeOfSubjects)
     {
         foreach (var term in terms)
         {
-            if (normalizedText.Any(text => ContainsPhrase(text, term)))
+            foreach (var text in normalizedText)
             {
+                if (!ContainsPhrase(text, term))
+                {
+                    continue;
+                }
+
+                if (freeOfSubjects.Any(subject => DeclaresFreeOf(text, subject)))
+                {
+                    continue;
+                }
+
                 conflicts.Add($"{restriction}: {term}");
+                break;
             }
         }
     }
+
+    /// <summary>
+    /// The word a publisher would use to declare a line free of this allergen. Deliberately narrow: a
+    /// "nut free" claim must not excuse peanuts, so peanuts answer to "peanut" alone.
+    /// </summary>
+    private static string[] FreeOfSubjects(string canonicalAllergen) => canonicalAllergen switch
+    {
+        "Gluten cereals" => ["gluten", "wheat"],
+        "Milk" => ["dairy", "milk", "lactose"],
+        "Eggs" => ["egg"],
+        "Peanuts" => ["peanut"],
+        "Tree nuts" => ["tree nut"],
+        "Soya" => ["soya", "soy"],
+        "Fish" => ["fish"],
+        "Crustaceans" => ["shellfish", "crustacean"],
+        "Molluscs" => ["shellfish", "mollusc"],
+        "Sesame" => ["sesame"],
+        "Mustard" => ["mustard"],
+        "Celery" => ["celery"],
+        "Sulphites" => ["sulphite", "sulfite"],
+        "Lupin" => ["lupin"],
+        _ => [],
+    };
 
     private static string CanonicalAllergen(string value) => value.Trim().ToLowerInvariant() switch
     {

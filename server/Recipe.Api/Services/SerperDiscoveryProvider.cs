@@ -30,6 +30,7 @@ public sealed class SerperDiscoveryProvider : IRecipeDiscoveryProvider
 {
     private readonly HttpClient _httpClient;
     private readonly GoogleSearchOptions _options;
+    private readonly SerperCreditLedger _ledger;
     private readonly ILogger<SerperDiscoveryProvider> _logger;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -37,10 +38,12 @@ public sealed class SerperDiscoveryProvider : IRecipeDiscoveryProvider
     public SerperDiscoveryProvider(
         HttpClient httpClient,
         IOptions<RecipeCatalogOptions> options,
+        SerperCreditLedger ledger,
         ILogger<SerperDiscoveryProvider> logger)
     {
         _httpClient = httpClient;
         _options = options.Value.GoogleSearch;
+        _ledger = ledger;
         _logger = logger;
     }
 
@@ -62,6 +65,14 @@ public sealed class SerperDiscoveryProvider : IRecipeDiscoveryProvider
         if (queries.Count == 0)
         {
             return [];
+        }
+
+        // Before the requests go out, and before every batch -- a retry and a quality fallback each come
+        // back through here, which is why the budget cannot be kept by the caller.
+        if (!_ledger.TryClaim(queries.Count, out var refusal))
+        {
+            _logger.LogWarning("SERPER BUDGET {Refusal}", refusal);
+            throw new SerperBudgetExhaustedException(refusal);
         }
 
         var perQuery = Math.Clamp(resultsPerQuery, 1, 20);

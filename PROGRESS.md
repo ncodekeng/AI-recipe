@@ -1,0 +1,282 @@
+# PLATE — filter acceptance work in progress
+
+Handover for a fresh session. Nothing here is committed. **Do not reset the working tree.**
+
+Last updated: 1 December 2026. Available-only 422 resolved; discovery quality diagnosed, see A2/A3.
+
+## State
+
+| | |
+|---|---|
+| Offline basket acceptance | 36/36 |
+| Backend tests | 771 passing |
+| Frontend tests | 362 passing |
+| Live acceptance | 8/10 hard cases, zero mandatory-filter violations |
+| Serper credits left | see "Budget" below |
+| Uncommitted | ~38 server files, 5 frontend files |
+| Provider / planner | `GoogleSearch` / `Deterministic` |
+| Deployment | not authorised |
+
+## Commands
+
+```bash
+# backend suite
+dotnet test server/Recipe.Api.Tests/Recipe.Api.Tests.csproj --nologo -v q
+
+# the 36 baskets only
+dotnet test server/Recipe.Api.Tests/Recipe.Api.Tests.csproj --nologo -v q --filter "FullyQualifiedName~BasketOffline"
+
+# frontend suite (run from the frontend directory, not with a `cd X && npm` chain -- fnm breaks that)
+cd .artifacts/plate-base44-fullstack && npm test
+
+# live runner: all scopes, one tool
+dotnet run --project server/Recipe.Api.Bench -- --base-url http://127.0.0.1:5070 \
+  --baskets mexican-tacos,french-salade-nicoise --reserve-credits 10 --out <dir>
+```
+
+### Starting the benchmark instance
+
+Start it in **Development**, so the credit ceiling arms without a production override:
+
+```powershell
+Set-Location 'D:\Projects\AI-recipe'
+Get-Content .env | Where-Object { $_ -match '^\$env:' } | ForEach-Object { Invoke-Expression $_ }
+$env:RecipeCatalog__Provider = 'GoogleSearch'
+$env:RecipeCatalog__GoogleSearch__MaxTotalCredits = '<remaining budget>'
+$env:ASPNETCORE_ENVIRONMENT = 'Development'
+$env:ASPNETCORE_URLS = 'http://localhost:5070'
+dotnet run --project server/Recipe.Api --no-launch-profile
+```
+
+Build to a **separate output directory** so a running instance cannot block it, and never reuse a
+process whose build you have not checked:
+
+```bash
+dotnet build server/Recipe.Api/Recipe.Api.csproj -c Debug -o <scratch>/benchbin -v q --nologo
+dotnet <scratch>/benchbin/Recipe.Api.dll        # with the env vars below
+```
+
+`/api/status` now reports `buildId` (the assembly MVID, unique per compilation), `environment` and
+`planningMode`. The live runner takes `--expect-build <id>` and **refuses to spend credits** on a
+mismatch. Check the id changed after every rebuild.
+
+Then confirm with `curl -s http://127.0.0.1:5070/api/status` — it reports `recipeProvider`,
+`serperCreditsUsed` and `serperCreditCeiling`. **A ceiling of 0 means it is not armed.**
+
+Two traps:
+
+- `--no-launch-profile` leaves the environment as **Production**, where the ceiling is deliberately
+  refused (see "Credit ledger"). Set `ASPNETCORE_ENVIRONMENT=Development`.
+- The running instance locks `server/Recipe.Api/bin/Debug/...`, so **stop it before any rebuild**.
+  Stopping the 5050 instance has been blocked by the permission system twice; 5070 is ours to stop.
+
+## What was built
+
+| Area | Files |
+|---|---|
+| Cooking time (strict) | `Services/CookingTimeRules.cs`, gate in `GoogleRecipeSearchClient`, backstop in `RecipeCatalogService` |
+| Meal type (strict forms / contextual occasions) | `Services/MealTypeFit.cs`, same two places |
+| Custom instructions | `Services/CustomInstructionRules.cs` |
+| Credit ceiling | `Services/SerperCreditLedger.cs`, armed in `Program.cs`, surfaced on `/api/status` |
+| Basket fixtures | `Recipe.Api.Tests/Fixtures/plate-api-test-baskets.json` (36 baskets, shared by both runners) |
+| Offline runner | `Recipe.Api.Tests/BasketOfflineTests.cs`, `BasketFixtures.cs` |
+| Live runner | `server/Recipe.Api.Bench/` (`Program.cs`, `Runner.cs`, `Report.cs`) |
+
+The live runner judges results with **its own** word lists, not the classifiers under test.
+
+## Confirmed root causes, fixed
+
+1. **Cooking time was never enforced** on the live provider. Only effect was the planner appending
+   "under N minutes" for limits ≤ 60, so 2 h and 4 h did nothing.
+2. **Meal type was a search term**, documented as such in `src/lib/mealTypes.js`. Nothing compared the
+   result with the request. `RecipeCourse` cannot tell a salad from a steak — it puts both in `Main`.
+3. **`MaxCookingMinutes` defaulted to 45**, harmless until something enforced it. Now 0 (Unlimited),
+   matching the selector.
+4. **Gluten-free false positive**: `"pasta"` is in the gluten list (correctly), so "gluten-free pasta"
+   read as a conflict. Fixed with **line-local negation**, not by removing the term.
+5. **Vegetarian named animals, never cuts** — "250g sirloin or rump steaks" passed. Cuts added.
+6. **`FormWord` returned the first family word anywhere in a title**, so "Taco Stuffed Peppers" was a
+   taco. Now reads the head position and treats a flavour modifier as a modifier.
+7. **Regex timeout was intermittent** (2 runs in 3), i.e. a 100 ms wall-clock budget under parallel
+   load, not a bad input. Atomic groups + the three publisher-text sites degrade instead of throwing.
+8. **Publisher categories were read as one joined string**, so `"… salad + dressing; sides"` was
+   condemned as a component. Judged one at a time now. *Found by the live run, not the offline suite.*
+9. **`RecipeSafetyValidator` message split and per-candidate `SAFETY BLOCKED reason=…` logging added.**
+   The code change is in and the suites pass, but see the warning below: the diagnosis it was based on
+   has **not** been confirmed against a build containing it.
+
+## Unresolved
+
+### A. ~~Available-only returns nothing for eggs / butter / salt~~ — RESOLVED 1 Dec 2026
+
+**Confirmed root cause.** `GoogleRecipeSearchClient.cs:239-252` returns an **empty but successful** batch
+on purpose when `OnlyUseAvailableIngredients` is set and nothing needs no shopping -- its own comment says
+an error there "would replace a useful screen with a red box", and the app shows that answer beside the
+offer of an unfiltered search. `RecipeSafetyValidator.Validate` then **threw** on the empty batch, turning
+that deliberate answer into a 422 and naming safety as the cause, for a basket with no diet and no
+allergens where no check had run.
+
+- Method: `RecipeSafetyValidator.Validate`
+- Condition: `accepted.Count == 0` reached with `response.Recipes.Count == 0`
+- Input: any response a provider deliberately returned empty
+
+**Fix:** an empty batch passes through unchanged, carrying its notice. The throw is reserved for a batch
+that arrived and was wholly blocked -- a real safety outcome. Nothing relaxed: there is nothing to
+validate, and every search that fails for its own reason still raises its own specific message first.
+
+**Live evidence** (build `ca48c39f5b8d`, verified fresh before the run): `HTTP 200`, 0 recipes, notice
+"No recipe was found that needs nothing bought. Showing every practical match instead is one tap away."
+Previously `HTTP 422`.
+
+Regression tests: `Recipe.Api.Tests/AvailableOnlyEmptyBatchTests.cs` -- empty batch passes through, a
+recipe using only available ingredients survives, a recipe needing something unavailable stays the search
+client's business (the validator must not become the available-only gate), a batch that arrived and was
+wholly blocked still errors, and a restriction-blocked batch still errors.
+
+**Note:** this says the search finds nothing that needs no shopping for eggs, butter and salt. That is now
+reported honestly rather than as an error; whether the search *should* find a scrambled-egg recipe for
+that basket is a separate question about discovery, still open.
+
+### A2. Available-only discovery quality — partially fixed, still returns nothing
+
+**Confirmed: discovery is the problem, not extraction and not rejection.** On the live Google path
+`OnlyUseAvailableIngredients` was a **pure post-discovery filter** -- the planner never saw it (only the
+unused Azure client steers on it). Queries for eggs/butter/salt were:
+
+```
+Eggs recipe breakfast | frittata Eggs recipe breakfast | curry Eggs recipe breakfast
+| chilaquiles Eggs recipe breakfast
+```
+
+Every rejection was **correct**: candidates genuinely needed milk, deli ham, bacon, mushrooms, Yukon gold
+potatoes. The search was looking for dishes the basket cannot make.
+
+**Two fixes made.**
+
+1. **Pantry staples were five exact strings** (`salt`, `black pepper`, `water`, `cooking oil`,
+   `olive oil`) matched by equality, so "sea salt", "vegetable oil" and bare "oil" all counted as
+   shopping. Spellings extended (`IngredientNormalizer.PantryStaples`). Deliberately **not** phrase
+   containment -- "red pepper" is a vegetable and "salted butter" is butter, and claiming either would tell
+   a customer a recipe needs nothing bought when it needs a capsicum. Guarded by
+   `PantryStapleSpellingTests`.
+2. **The planner now knows the mode was asked for** -- one word, `simple`, added in `Qualifiers` only when
+   `OnlyUseAvailableIngredients` is set. Default plans, ranking and the dish table untouched.
+
+**Still returns nothing, and the reason is measured.** The dish-concept prefixes dominate discovery: the
+queries are now `frittata / curry / chilaquiles Eggs recipe simple breakfast`, and every candidate is a
+frittata wanting cheese, milk, potatoes or bacon. One qualifier word cannot outweigh a dish concept that
+brings its own ingredient list.
+
+**Next step, not started:** when available-only is set, prefer dish concepts whose core ingredients are a
+subset of the basket, and fall back to the plain subject query rather than concept variants. That is a
+real change to `CuisineDishes`/`RecipeSearchPlanner` selection and should be measured across diverse
+baskets, not just this one.
+
+### A3. ~~Bare "pepper"~~ — RESOLVED 1 Dec 2026 (approved)
+
+Direction-aware, not a global remap. `IngredientNormalizer.IsPantryStapleInRecipeLine` reads a publisher's
+line as seasoning only when it reads as seasoning: a count, a preparation word, a colour, "bell",
+"capsicum" or a chilli name all mean the vegetable, and anything still ambiguous stays required -- the
+conservative direction, because the mode promises nothing needs buying. The **basket** side is untouched:
+`pepper` still canonicalises to `bell pepper`, so picking peppers off a shelf still matches a recipe
+wanting peppers. Wired into `RecipeRankingService` (recipe lines only). Pinned by `PepperDirectionTests`
+(20 cases, both directions) and `PantryStapleSpellingTests`.
+
+**Live evidence** (build `3a5009c5ff6d`): missing-ingredient lists no longer contain staples. Before:
+`pepper, milk, …`. After: `chopped red onions, garlic, fresh corn kernels, kale, tomatoes, sumac` --
+only genuine ingredients.
+
+### A4. Available-only dish selection — the remaining blocker, lever identified
+
+Still 0 accepted for eggs/butter/salt, and the cause is now isolated to **one place**.
+
+With no cuisine chosen, `RecipeSearchPlanner.Plan` asks **each cuisine for its best dish** for the basket
+(`foreach (var option in Cuisines)` → `CuisineDishes.For(option, concepts, mealType).FirstOrDefault()`).
+For eggs that yields `frittata`, `curry`, `chilaquiles` -- every one of which brings its own ingredient
+list. Measured queries:
+
+```
+Eggs recipe simple breakfast | frittata Eggs recipe simple breakfast
+| curry Eggs recipe simple breakfast | chilaquiles Eggs recipe simple breakfast
+```
+
+and the candidates are loaded frittatas wanting bacon, cheese, mushrooms and potatoes. Rejections are all
+correct. The `simple` qualifier alone cannot outweigh a named dish concept, as predicted.
+
+**The approved change, not yet written.** When `OnlyUseAvailableIngredients` is set:
+
+- filter dish concepts to those whose `Dish.CoreIngredients` are satisfiable by the normalised basket plus
+  permitted staples;
+- exclude concepts with a confirmed missing essential;
+- treat empty `CoreIngredients` as **uncertain**, so it is excluded rather than assumed compatible;
+- fall back to ingredient-focused queries when no concept qualifies, keeping four distinct queries;
+- leave the plan untouched when the mode is off.
+
+`Dish.CoreIngredients` already exists, so the data is there. It changes **concept selection**, so it needs
+the diverse-basket regression set you specified (eggs+butter+salt, rice+eggs+spring onions, potatoes+
+butter, pasta+tomatoes, chicken+rice, mixed vegetables, beef+peppers, bread+cheese) measured before and
+after -- which is why it was not started on a thin context budget rather than written unverified.
+
+### B. French salade niçoise — error attribution unexplained
+
+Fails with "No French recipe could be verified … pages found were from other kitchens", but:
+
+- `CuisineFit` does produce `InStyle` for unstated publisher cuisine (`standing=InStyle` seen live).
+- Every pipeline line in that run showed `rejectedCuisine=0`.
+
+So the message does not match the counters. Trace the empty-result message selection in
+`GoogleRecipeSearchClient` (the five-way throw) and any post-provider filter.
+
+### C. Missing live coverage
+
+Vegetarian steak/sirloin as a live negative; a **successful** finite-time search (an empty result proves
+no violation but not that valid recipes are accepted); combined filters; repeatability of the two failed
+baskets; and Mexican tacos *present* versus *ranked first* (it has landed at #3 and #4, never #1).
+
+### D. Stage timing
+
+Mexican tacos 20.2 s and Italian gluten-free 18.6 s are unexplained. No per-stage instrumentation yet.
+
+### E. Dish-table metadata
+
+34 of 224 dishes carry meal-type metadata (15%); Indian and Korean have none; "Dinner" and "Sandwich"
+appear nowhere. Offline proposal requested, table deliberately unmodified.
+
+### F. Filters presented as constraints but not enforced
+
+`High Protein`, `Healthy`, `Low Carb`, `Family Meal`, `Quick Meals`, `Luxury Dining`, `Budget Friendly`,
+`Comfort Food`, `Meal Prep`, `Chef's Choice` are **query hints only**, and only the first two reach the
+query. Profile `difficulty` and `mood` are saved and never sent. `Quick Meals` is **not** wired to the
+cooking-time limit.
+
+## Credit ledger
+
+Process-local, never resets, cleared by a restart — a fuse, not a quota. Thread-safe (one lock around
+read and increment). **Refused in Production** unless
+`RecipeCatalog:GoogleSearch:AllowCreditCeilingInProduction` is set, so it cannot silently become a
+permanent production search limit.
+
+## Budget
+
+| Session | Spent |
+|---|---|
+| Phase 4 live run (10 cases) | 40 |
+| Re-runs after the category fix | 16 |
+| Confirmation runs | 8 |
+| Available-only reproduction (previous session) | 8 |
+| Available-only confirmation (1 Dec: verified build + fix proof) | 8 |
+| Priority 1 discovery investigation (1 Dec, 3 runs) | 12 |
+| Direction-aware normalisation verification (1 Dec) | 4 |
+| **Total** | **96 of 150** |
+| **Remaining authorised** | **54** |
+
+The previous session's 8 were already inside the 72, so they are not double counted.
+
+Rate is **4 credits per request** (one per planned query, four queries per batch). An earlier estimate
+of 12 per request was wrong.
+
+## Constraints to honour
+
+Do not change ranking weights, the deterministic planner, Google Image Search, membership accounting, or
+dietary/allergen/cooking-time/meal-type enforcement. No new runtime LLM calls. No commit, package or
+deploy without approval.

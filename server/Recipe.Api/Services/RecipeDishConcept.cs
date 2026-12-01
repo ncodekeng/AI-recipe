@@ -227,23 +227,86 @@ public static class RecipeDishConcept
     ///
     /// For <see cref="DishFamily"/>, which needs a family for the titles the culinary table does not hold.
     /// </summary>
+    /// <summary>
+    /// Words that turn the form word in front of them into a flavour rather than the dish. "Taco Stuffed
+    /// Peppers" is stuffed peppers that taste of tacos; the diner is eating a pepper. The same shape covers
+    /// "taco seasoned chicken", "curry spiced cauliflower", "katsu style chicken" -- a form word modifying
+    /// a dish is not that dish, in any kitchen.
+    /// </summary>
+    private static readonly HashSet<string> FlavourModifiers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "stuffed", "seasoned", "spiced", "flavoured", "flavored", "style", "styled", "inspired",
+        "crusted", "rubbed", "marinated", "dusted", "topped",
+    };
+
+    /// <summary>
+    /// The kind of dinner a title names, or null when it names none.
+    ///
+    /// Position decides, because English puts the head of a dish name last: "beef tacos" is tacos, "beef
+    /// taco salad" is a salad. The first match used to win, which made both of those tacos and let "Taco
+    /// Stuffed Peppers" be counted as an actual taco -- the fault the Mexican basket was written to catch.
+    /// </summary>
     public static string? FormWord(string? title)
     {
-        var tokens = Tokens(title);
-        if (tokens.Count == 0)
+        var ordered = OrderedTokens(title);
+        if (ordered.Count == 0)
         {
             return null;
         }
 
-        foreach (var (family, spellings) in FormFamilies)
+        string? head = null;
+        for (var i = 0; i < ordered.Count; i++)
         {
-            if (spellings.Any(spelling => tokens.Contains(Stem(spelling))))
+            var family = FormFamilies
+                .FirstOrDefault(entry => entry.Spellings.Any(spelling => Stem(spelling) == ordered[i]))
+                .Family;
+            if (family is null)
             {
-                return family;
+                continue;
+            }
+
+            // A form word followed by a flavour modifier is describing what comes after it, not itself.
+            if (ordered.Skip(i + 1).Any(FlavourModifiers.Contains))
+            {
+                continue;
+            }
+
+            head = family;
+        }
+
+        return head;
+    }
+
+    /// <summary>
+    /// The title's content words in the order the publisher wrote them, stemmed the same way Tokens stems
+    /// them. Tokens itself is a set, because overlap scoring does not care about order; this does.
+    /// </summary>
+    private static List<string> OrderedTokens(string? title)
+    {
+        var dish = StripPublisherSuffix(title);
+        if (string.IsNullOrWhiteSpace(dish))
+        {
+            return [];
+        }
+
+        var cleaned = WhitespaceRun.Replace(NonWord.Replace(dish, " "), " ").Trim();
+        var ordered = new List<string>();
+        foreach (var token in cleaned.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            // Everything after a joining word is an accompaniment: "steak with a green salad" is a steak.
+            if (token.Equals("with", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("served", StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            if (token.Length > 1 && !Filler.Contains(token))
+            {
+                ordered.Add(Stem(token));
             }
         }
 
-        return null;
+        return ordered;
     }
 
     /// <summary>

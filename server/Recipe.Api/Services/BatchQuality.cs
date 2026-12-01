@@ -24,11 +24,17 @@ public static class BatchQuality
 
     private static readonly Verdict Fine = new(false, "");
 
+    /// <param name="relevanceScores">
+    /// What the batch scored, where the caller has already worked it out. Relevance is computed against
+    /// the pantry, which this cannot see, so a caller that has not computed it passes nothing and the
+    /// relevance test is simply not applied rather than guessed at.
+    /// </param>
     public static Verdict Assess(
         IReadOnlyList<RecipeSuggestion> accepted,
         GenerateRecipesRequest request,
         int target,
-        QueryPlanningOptions planning)
+        QueryPlanningOptions planning,
+        IReadOnlyList<int>? relevanceScores = null)
     {
         if (target <= 0)
         {
@@ -40,6 +46,37 @@ public static class BatchQuality
         if (accepted.Count < wanted)
         {
             return new Verdict(true, $"only {accepted.Count} of {target} verified");
+        }
+
+        // The same dinner twice. A full batch can still be a poor one, and this is the failure a customer
+        // sees first -- two gratins reads as a broken search however well each one scored.
+        var families = DishFamily.DistinctFamilies(accepted.Select(recipe => recipe.Title));
+        var wantedFamilies = Math.Max(1, (int)Math.Ceiling(target * Math.Clamp(planning.FallbackFamilyFraction, 0.1, 1.0)));
+        if (accepted.Count >= wanted && families < Math.Min(wantedFamilies, accepted.Count))
+        {
+            return new Verdict(true, $"{families} different dinners in {accepted.Count} results");
+        }
+
+        // A dish the customer asked for by name, absent from what came back. Only when they named one the
+        // dish table recognises -- otherwise there is nothing to test against.
+        var asked = CuisineDishes.DishNameFrom(request.CustomInstructions);
+        if (!string.IsNullOrWhiteSpace(asked))
+        {
+            var askedFamily = CuisineDishes.FamilyOf(asked) ?? asked;
+            var found = accepted.Any(recipe =>
+                string.Equals(CuisineDishes.FamilyOf(CuisineDishes.DishNameFrom(recipe.Title)) ?? string.Empty,
+                    askedFamily, StringComparison.OrdinalIgnoreCase));
+            if (!found)
+            {
+                return new Verdict(true, $"nothing matched the {asked} that was asked for");
+            }
+        }
+
+        // Nothing in the batch is a strong answer, however many there are.
+        if (relevanceScores is { Count: > 0 } && planning.FallbackMinimumTopRelevance > 0 &&
+            relevanceScores.Max() < planning.FallbackMinimumTopRelevance)
+        {
+            return new Verdict(true, $"best result scored {relevanceScores.Max()}");
         }
 
         // Results that are not the cuisine asked for. Judged only on what publishers actually stated: a

@@ -78,11 +78,28 @@ public sealed class GoogleRecipeSearchClient(
             _options.MaxQueries,
             batchesAlready * _options.MaxQueries,
             searchFocus,
-            normalizer);
+            normalizer,
+            CarrierRetentionMode(_planning));
 
         // The deterministic plan is always computed first, so a model is an upgrade on something that
         // already works rather than a dependency. Under investigation: see QueryPlanningOptions.
         var planSource = "deterministic";
+        var plannerTokens = 0;
+        var plannerCostUsd = 0m;
+        var plannerMs = 0L;
+        string? plannerInvalid = null;
+        var fallbackFired = "no";
+
+        // Counted separately, because they answer different questions and one number cannot. A model can
+        // be asked and refused; a fallback can fire and its plan still be rejected; a retry can run a
+        // second batch of searches that costs credits whether or not its results are kept. Reporting
+        // "plans used = 0" beside a model bill is what made the last benchmark unreadable.
+        var modelRequests = 0;
+        var modelAccepted = 0;
+        var modelRejected = 0;
+        var fallbackActivations = 0;
+        var extraBatches = 0;
+        var searchQueries = 0;
         if (_planning.UsesLlm && llmQueries.IsConfigured && batchesAlready == 0)
         {
             var choice = _planning.IsHybrid
@@ -92,14 +109,20 @@ public sealed class GoogleRecipeSearchClient(
             if (choice.AskTheModel)
             {
                 var suggested = await llmQueries.PlanAsync(request, _options.MaxQueries, cancellationToken);
-                if (suggested.Count > 0)
+                modelRequests++;
+                if (suggested.Queries.Count > 0) { modelAccepted++; } else { modelRejected++; }
+                plannerTokens = suggested.PromptTokens + suggested.CompletionTokens;
+                plannerCostUsd = suggested.EstimatedCostUsd;
+                plannerMs = suggested.ElapsedMs;
+                plannerInvalid = suggested.ValidationFailure;
+                if (suggested.Queries.Count > 0)
                 {
-                    queries = suggested;
+                    queries = suggested.Texts;
                     planSource = choice.Reason;
                 }
                 else
                 {
-                    // A model that cannot answer makes the search ordinary, not failed.
+                    // A model that cannot answer, or answers badly, makes the search ordinary not failed.
                     planSource = $"{choice.Reason} (fell back)";
                 }
             }
@@ -107,11 +130,21 @@ public sealed class GoogleRecipeSearchClient(
 
         var planningMs = planning.ElapsedMilliseconds;
         logger.LogInformation(
-            "QUERY PLAN mode={Mode} source={Source} queries={Count} elapsed={ElapsedMs}ms",
+            "QUERY PLAN mode={Mode} source={Source} queries={Count} elapsed={ElapsedMs}ms "
+            + "llmMs={LlmMs} tokens={Tokens} costUsd={CostUsd:F5} invalid={Invalid} serperCredits={Credits} "
+            + "text={Queries}",
             _planning.Mode,
             planSource,
             queries.Count,
-            planningMs);
+            planningMs,
+            plannerMs,
+            plannerTokens,
+            plannerCostUsd,
+            plannerInvalid ?? "none",
+            queries.Count,
+            // The queries themselves. Their absence made "which queries did it run" unanswerable from a
+            // log, which is the first thing any search investigation needs.
+            string.Join(" | ", queries.Select(query => query.Length > 60 ? query[..60] : query)));
 
         if (queries.Count == 0)
         {
@@ -122,6 +155,7 @@ public sealed class GoogleRecipeSearchClient(
                     "The recipe search could not be planned. Try different ingredients or restrictions.");
         }
 
+        searchQueries += queries.Count;
         var candidates = await discovery.DiscoverAsync(queries, _options.ResultsPerQuery, cancellationToken);
 
         // Listing pages are dropped before anything is fetched. An index page titled "Beef brisket recipes"
@@ -157,11 +191,23 @@ public sealed class GoogleRecipeSearchClient(
             (continuation || _planning.FallbackOnFirstBatch) &&
             planSource == "deterministic")
         {
-            var verdict = BatchQuality.Assess(collected.Recipes, request, target, _planning);
+            var verdict = BatchQuality.Assess(
+                collected.Recipes, request, target, _planning,
+                collected.Recipes.Select(recipe => Strength(recipe, request)).ToList());
             if (verdict.Weak)
             {
+                // One attempt and no more. A second would double the search again for a customer who is
+                // already waiting, and the first retry is where the evidence says the gain is.
+                fallbackActivations++;
                 var replanned = await llmQueries.PlanAsync(request, _options.MaxQueries, cancellationToken);
-                if (replanned.Count > 0)
+                modelRequests++;
+                if (replanned.Queries.Count > 0) { modelAccepted++; } else { modelRejected++; }
+                plannerTokens += replanned.PromptTokens + replanned.CompletionTokens;
+                plannerCostUsd += replanned.EstimatedCostUsd;
+                plannerMs += replanned.ElapsedMs;
+                plannerInvalid ??= replanned.ValidationFailure;
+                fallbackFired = verdict.Reason;
+                if (replanned.Queries.Count > 0)
                 {
                     logger.LogInformation(
                         "BATCH RETRY reason={Reason} had={Had} target={Target}",
@@ -169,15 +215,27 @@ public sealed class GoogleRecipeSearchClient(
                         collected.Recipes.Count,
                         target);
 
+                    extraBatches++;
+                    searchQueries += replanned.Texts.Count;
                     var retried = await SearchAgainAsync(
-                        replanned, request, target, alreadyShown, collected, cancellationToken);
+                        replanned.Texts, request, target, alreadyShown, collected, cancellationToken);
 
-                    // Only if it actually did better. A retry that finds less keeps what was already in hand.
-                    if (retried is not null && retried.Recipes.Count > collected.Recipes.Count)
+                    // Only if it actually did better. A retry that finds less, or finds the same dinners
+                    // again, keeps what was already in hand: a fallback having run is not a reason to
+                    // throw away results that verified.
+                    var acceptance = AcceptRetry(retried, collected, request);
+                    if (acceptance.Accept)
                     {
-                        collected = retried;
+                        collected = retried!;
                         planSource = $"retry: {verdict.Reason}";
                     }
+
+                    logger.LogInformation(
+                        "RETRY {Outcome} reason={Reason} had={Had} now={Now}",
+                        acceptance.Accept ? "KEPT" : "DISCARDED: " + acceptance.Reason,
+                        verdict.Reason,
+                        collected.Recipes.Count,
+                        retried?.Recipes.Count ?? 0);
                 }
             }
         }
@@ -212,7 +270,14 @@ public sealed class GoogleRecipeSearchClient(
             // customer can simply be told that the filter is what emptied the batch and offered the
             // search without it.
             throw new RecipeSafetyException(
-                collected.RejectedCuisine > 0 && !string.IsNullOrWhiteSpace(request.CuisinePreference)
+                collected.RejectedMealType > 0 && !string.IsNullOrWhiteSpace(request.MealType)
+                    ? $"No {request.MealType.ToLowerInvariant()} could be verified for what you have. The "
+                      + "pages found were other kinds of dish. Try a different meal type, or Any."
+                    : collected.RejectedCookingTime > 0 && request.MaxCookingMinutes > 0
+                    ? $"No recipe could be confirmed to take {CookingTimeRules.Describe(request.MaxCookingMinutes)}. "
+                      + "The pages found either state a longer time or do not say how long they take. Try "
+                      + "allowing more time."
+                    : collected.RejectedCuisine > 0 && !string.IsNullOrWhiteSpace(request.CuisinePreference)
                     ? $"No {request.CuisinePreference} recipe could be verified for what you have. The pages "
                       + "found were from other kitchens. Try searching without the cuisine filter."
                     : collected.RejectedBelowFloor > 0
@@ -228,8 +293,11 @@ public sealed class GoogleRecipeSearchClient(
             + "rejectedMainIngredient={RejectedMain} rejectedDuplicate={RejectedDuplicate} "
             + "rejectedThin={RejectedThin} rejectedWeak={RejectedWeak} rejectedFamily={RejectedFamily} "
             + "rejectedCuisine={RejectedCuisine} rejectedBelowFloor={RejectedBelowFloor} "
-            + "rejectedIncomplete={RejectedIncomplete} replaced={Replaced} relaxed={Relaxed} "
-            + "families={Families} weakest={Weakest}",
+            + "rejectedIncomplete={RejectedIncomplete} rejectedCookingTime={RejectedCookingTime} "
+            + "rejectedMealType={RejectedMealType} rejectedInstruction={RejectedInstruction} "
+            + "replaced={Replaced} relaxed={Relaxed} "
+            + "families={Families} weakest={Weakest} planSource={PlanSource} fallback={Fallback} "
+            + "llmTokens={LlmTokens} llmCostUsd={LlmCostUsd:F5} serperCredits={SerperCredits}",
             batchesAlready + 1,
             queries.Count,
             candidates.Count,
@@ -248,10 +316,41 @@ public sealed class GoogleRecipeSearchClient(
             collected.RejectedCuisine,
             collected.RejectedBelowFloor,
             collected.RejectedIncomplete,
+            collected.RejectedCookingTime,
+            collected.RejectedMealType,
+            collected.RejectedInstruction,
             collected.Replaced,
             collected.Relaxed,
             DishFamily.DistinctFamilies(collected.Recipes.Select(recipe => recipe.Title)),
-            collected.Recipes.Count == 0 ? 0 : collected.Recipes.Min(recipe => Strength(recipe, request)));
+            collected.Recipes.Count == 0 ? 0 : collected.Recipes.Min(recipe => Strength(recipe, request)),
+            planSource,
+            fallbackFired,
+            plannerTokens,
+            plannerCostUsd,
+            searchQueries);
+
+        // Written last, so it reports what happened rather than what was expected to. Each count answers
+        // one question: how often the model was asked, how often its answer was usable, how often a weak
+        // batch sent us back, and how many searches were actually paid for.
+        logger.LogInformation(
+            "SEARCH ACCOUNT planSource={PlanSource} modelRequests={ModelRequests} "
+            + "modelAccepted={ModelAccepted} modelRejected={ModelRejected} "
+            + "fallbackActivations={FallbackActivations} fallbackReason={FallbackReason} "
+            + "extraBatches={ExtraBatches} serperCredits={SerperCredits} llmTokens={LlmTokens} "
+            + "llmCostUsd={LlmCostUsd:F5} llmMs={LlmMs} invalid={Invalid} verified={Verified}",
+            planSource,
+            modelRequests,
+            modelAccepted,
+            modelRejected,
+            fallbackActivations,
+            fallbackFired,
+            extraBatches,
+            searchQueries,
+            plannerTokens,
+            plannerCostUsd,
+            plannerMs,
+            plannerInvalid ?? "none",
+            collected.Recipes.Count);
 
         // A short batch says why it is short, in the notice the app shows above the results.
         //
@@ -379,6 +478,10 @@ public sealed class GoogleRecipeSearchClient(
         var rejectedCuisine = 0;
         var rejectedBelowFloor = 0;
         var rejectedIncomplete = 0;
+        var rejectedCookingTime = 0;
+        var rejectedMealType = 0;
+        var rejectedInstruction = 0;
+        var excludedByInstruction = CustomInstructionRules.ExcludedDishFamilies(request.CustomInstructions);
         var replaced = 0;
         var relaxed = 0;
         var acceptedFromImages = 0;
@@ -501,6 +604,32 @@ public sealed class GoogleRecipeSearchClient(
 
                 var suggestion = BuildSuggestion(candidate, page, request);
 
+                // The chosen cooking time, enforced here rather than on the finished batch. A batch is
+                // picked on relevance, so filtering it afterwards would only shorten the results by luck;
+                // asking now means the search reads on through the candidates it already has and spends
+                // the remaining page budget looking for a recipe that does fit.
+                //
+                // Strict by instruction: a page whose total time cannot be established is turned down,
+                // because the limit is a constraint the customer set, not a preference to weigh. The
+                // publisher's own total is preferred; prep plus cook stands in only when both are stated.
+                var timing = CookingTimeRules.Assess(
+                    request.MaxCookingMinutes, page.TotalMinutes, page.PrepMinutes, page.CookMinutes);
+                if (!timing.Accepted)
+                {
+                    rejectedCookingTime++;
+                    logger.LogInformation(
+                        "REJECTED TIME limit={Limit} prep={Prep} cook={Cook} total={Total} verdict={Verdict} "
+                        + "reason={Reason} {Title}",
+                        request.MaxCookingMinutes,
+                        page.PrepMinutes,
+                        page.CookMinutes,
+                        timing.TotalMinutes,
+                        timing.Verdict,
+                        timing.Reason,
+                        suggestion.Title);
+                    continue;
+                }
+
                 // A recipe whose publisher placed it in another kitchen is not what somebody who picked a
                 // cuisine asked for, however well it fits the basket. Only a stated cuisine counts as a
                 // mismatch; a page that states none is Unknown and goes on as normal.
@@ -510,6 +639,44 @@ public sealed class GoogleRecipeSearchClient(
                 if (CuisineFit.IsConfirmedMismatch(StandingOf(suggestion, request)))
                 {
                     rejectedCuisine++;
+                    continue;
+                }
+
+                // And whether it is the kind of thing that was asked for. Separate from cuisine and from
+                // the component penalty: a French main course is French and is a whole dish, and is still
+                // not a salad. Salad, soup and sandwich are shapes of dish and are judged strictly;
+                // breakfast, lunch, dinner and snack are occasions and reject only a contradiction.
+                //
+                // Discarded rather than held, for the cuisine reason: a batch filled from the held pile
+                // must never be able to produce the dish the customer ruled out.
+                // A dish the customer ruled out in their own words. Only the unambiguous half of what they
+                // wrote reaches here -- "not tacos" names a dish this codebase knows, "not too spicy" names
+                // nothing and stays the search hint it always was.
+                if (CustomInstructionRules.IsExcluded(suggestion.Title, excludedByInstruction))
+                {
+                    rejectedInstruction++;
+                    logger.LogInformation(
+                        "REJECTED INSTRUCTION excluded={Excluded} family={Family} {Title}",
+                        string.Join(", ", excludedByInstruction),
+                        DishFamily.Of(suggestion.Title) ?? "unknown",
+                        suggestion.Title);
+                    continue;
+                }
+
+                var mealFit = MealTypeFit.Assess(request.MealType, page.Category, page.Title);
+                if (!mealFit.Accepted)
+                {
+                    rejectedMealType++;
+                    logger.LogInformation(
+                        "REJECTED MEALTYPE asked={Asked} category={Category} dish={Dish} standing={Standing} "
+                        + "evidence={Evidence} reason={Reason} {Title}",
+                        request.MealType,
+                        page.Category,
+                        CuisineDishes.DishNameFrom(page.Title) ?? "unknown",
+                        MealTypeFit.Label(mealFit.Standing),
+                        mealFit.Evidence,
+                        mealFit.Reason,
+                        suggestion.Title);
                     continue;
                 }
 
@@ -537,6 +704,11 @@ public sealed class GoogleRecipeSearchClient(
                 if (request.OnlyUseAvailableIngredients && !NeedsNothingBought(suggestion, request))
                 {
                     rejectedIncomplete++;
+                    logger.LogInformation(
+                        "REJECTED AVAILABLE missing={Missing} ingredients={Count} {Title}",
+                        string.Join(", ", Match(suggestion, request).MissingIngredients.Take(6).Select(item => item.Name)),
+                        suggestion.Ingredients.Count,
+                        suggestion.Title);
                     continue;
                 }
 
@@ -663,7 +835,7 @@ public sealed class GoogleRecipeSearchClient(
         return new Collected(
             accepted, pagesRead, rejectedMain, rejectedDuplicate, rejectedThin,
             rejectedWeak, rejectedFamily, rejectedCuisine, rejectedBelowFloor, rejectedIncomplete,
-            replaced, relaxed, acceptedFromImages);
+            rejectedCookingTime, rejectedMealType, rejectedInstruction, replaced, relaxed, acceptedFromImages);
     }
 
     /// <summary>
@@ -695,6 +867,93 @@ public sealed class GoogleRecipeSearchClient(
     /// basket counts as neither available nor missing, so a recipe with one of them used to look complete.
     /// Promising a customer they can cook now is exactly the claim that must not be made on a guess.
     /// </summary>
+    /// <summary>
+    /// The retention mode in force: the named setting where there is one, and the older boolean where
+    /// that is all that was configured.
+    /// </summary>
+    private static CarrierRetention CarrierRetentionMode(QueryPlanningOptions planning) =>
+        Enum.TryParse<CarrierRetention>(planning.CarrierRetention, ignoreCase: true, out var mode) &&
+        mode != CarrierRetention.None
+            ? mode
+            : planning.RetainSignatureIngredients ? CarrierRetention.Signature : CarrierRetention.None;
+
+    /// <summary>
+    /// Whether a retried batch may replace the one in hand.
+    ///
+    /// More recipes is not enough on its own, and neither is more dinners. A batch that came back bigger
+    /// by reaching into another kitchen, or by scraping along the floor of the relevance scale, is worse
+    /// than the smaller batch it would replace -- the customer sees the quality, not the count. So the
+    /// count has to improve AND nothing else may get worse.
+    ///
+    /// The retry merges into the original rather than replacing it (see SearchAgainAsync), so the recipes
+    /// already verified cannot be lost here; what is guarded is what the retry adds.
+    /// </summary>
+    private (bool Accept, string Reason) AcceptRetry(
+        Collected? retried,
+        Collected original,
+        GenerateRecipesRequest request)
+    {
+        if (retried is null)
+        {
+            return (false, "nothing came back");
+        }
+
+        var bigger = retried.Recipes.Count > original.Recipes.Count;
+        var moreDinners = retried.Recipes.Count == original.Recipes.Count &&
+            DishFamily.DistinctFamilies(retried.Recipes.Select(recipe => recipe.Title))
+                > DishFamily.DistinctFamilies(original.Recipes.Select(recipe => recipe.Title));
+        if (!bigger && !moreDinners)
+        {
+            return (false, "no better than what was already found");
+        }
+
+        // The cuisine rule is absolute everywhere else in this search and it is absolute here too.
+        var cuisine = request.CuisinePreference?.Trim() ?? string.Empty;
+        if (cuisine.Length > 0 && !cuisine.Equals("Surprise Me", StringComparison.OrdinalIgnoreCase))
+        {
+            var intruder = retried.Recipes.FirstOrDefault(recipe =>
+                CuisineFit.IsConfirmedMismatch(Match(recipe, request).CuisineStanding));
+            if (intruder is not null)
+            {
+                return (false, $"it brought in a {cuisine} mismatch");
+            }
+        }
+
+        // No result below the floor, and the best of the batch no weaker than before: a retry that adds a
+        // fourth recipe by lowering the ceiling has not helped.
+        var floor = Math.Clamp(_options.MinimumShownPercentage, 0, 100);
+        if (retried.Recipes.Any(recipe => Strength(recipe, request) < floor))
+        {
+            return (false, "it added a result below the floor");
+        }
+
+        var bestBefore = original.Recipes.Count == 0
+            ? 0
+            : original.Recipes.Max(recipe => Strength(recipe, request));
+        var bestAfter = retried.Recipes.Max(recipe => Strength(recipe, request));
+        if (bestAfter < bestBefore)
+        {
+            return (false, $"its best result is weaker ({bestAfter} against {bestBefore})");
+        }
+
+        // Every dinner the first batch found is still there. The merge preserves them by construction,
+        // and this says so out loud rather than trusting it from a distance.
+        var before = original.Recipes
+            .Select(recipe => DishFamily.Of(recipe.Title) ?? string.Empty)
+            .Where(family => family.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var after = retried.Recipes
+            .Select(recipe => DishFamily.Of(recipe.Title) ?? string.Empty)
+            .Where(family => family.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (!before.IsSubsetOf(after))
+        {
+            return (false, "it lost a dinner the first batch had found");
+        }
+
+        return (true, "better on every count");
+    }
+
     private bool NeedsNothingBought(RecipeSuggestion recipe, GenerateRecipesRequest request)
     {
         var match = Match(recipe, request);
@@ -891,6 +1150,17 @@ public sealed class GoogleRecipeSearchClient(
         /// or because a line of theirs could not be read well enough to say.
         /// </summary>
         int RejectedIncomplete,
+        /// <summary>
+        /// Pages turned down for the chosen cooking time: over the limit, or stating no total time at all.
+        /// </summary>
+        int RejectedCookingTime,
+        /// <summary>
+        /// Pages turned down for the chosen meal type: a different shape of dish, a component, or -- for
+        /// salad, soup and sandwich -- nothing establishing that it is one.
+        /// </summary>
+        int RejectedMealType,
+        /// <summary>Pages naming a dish the customer ruled out in their own words.</summary>
+        int RejectedInstruction,
         /// <summary>Weak results displaced by a stronger page found by reading on.</summary>
         int Replaced,
         /// <summary>

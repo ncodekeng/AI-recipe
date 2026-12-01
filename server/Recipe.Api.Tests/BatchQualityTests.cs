@@ -91,6 +91,96 @@ public sealed class BatchQualityTests
         Assert.Equal("Deterministic", planning.Mode);
     }
 
+    // ---- What else makes a batch weak enough to search again for ----------------------------------
+
+    [Fact]
+    public void A_full_batch_of_the_same_dinner_is_still_a_weak_batch()
+    {
+        // Four results, four titles, two dinners. A count of recipes cannot see this, and it is the
+        // failure a customer notices first.
+        var batch = Batch(
+            ("Ground Beef Fajitas", "Mexican"),
+            ("Flank Steak Fajitas", "Mexican"),
+            ("Beef Steak Fajitas", "Mexican"),
+            ("Beef Quesadillas", "Mexican"));
+
+        var verdict = BatchQuality.Assess(batch, Request("Mexican"), 4, new QueryPlanningOptions());
+
+        Assert.True(verdict.Weak);
+        Assert.Contains("different dinners", verdict.Reason);
+    }
+
+    [Fact]
+    public void Four_different_dinners_are_not_a_weak_batch()
+    {
+        var batch = Batch(
+            ("Beef Tacos", "Mexican"),
+            ("Beef Fajitas", "Mexican"),
+            ("Beef Quesadillas", "Mexican"),
+            ("Beef Burritos", "Mexican"));
+
+        Assert.False(BatchQuality.Assess(batch, Request("Mexican"), 4, new QueryPlanningOptions()).Weak);
+    }
+
+    [Fact]
+    public void A_dish_the_customer_asked_for_by_name_should_be_in_the_batch()
+    {
+        var request = Request("Mexican") with { CustomInstructions = "I want tacos" };
+        var batch = Batch(
+            ("Beef Fajitas", "Mexican"),
+            ("Beef Quesadillas", "Mexican"),
+            ("Beef Burritos", "Mexican"),
+            ("Beef Enchiladas", "Mexican"));
+
+        var verdict = BatchQuality.Assess(batch, request, 4, new QueryPlanningOptions());
+
+        Assert.True(verdict.Weak);
+        Assert.Contains("taco", verdict.Reason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void The_dish_being_present_settles_it()
+    {
+        var request = Request("Mexican") with { CustomInstructions = "I want tacos" };
+        var batch = Batch(
+            ("Crispy Beef Tacos", "Mexican"),
+            ("Beef Fajitas", "Mexican"),
+            ("Beef Quesadillas", "Mexican"),
+            ("Beef Burritos", "Mexican"));
+
+        Assert.False(BatchQuality.Assess(batch, request, 4, new QueryPlanningOptions()).Weak);
+    }
+
+    [Fact]
+    public void A_batch_whose_best_result_is_poor_is_weak_however_many_it_holds()
+    {
+        var batch = Batch(
+            ("Beef Tacos", "Mexican"),
+            ("Beef Fajitas", "Mexican"),
+            ("Beef Quesadillas", "Mexican"),
+            ("Beef Burritos", "Mexican"));
+
+        var verdict = BatchQuality.Assess(
+            batch, Request("Mexican"), 4, new QueryPlanningOptions(), [41, 38, 35, 30]);
+
+        Assert.True(verdict.Weak);
+        Assert.Contains("best result scored 41", verdict.Reason);
+    }
+
+    [Fact]
+    public void Relevance_is_not_guessed_at_when_the_caller_has_not_worked_it_out()
+    {
+        // Relevance is computed against the pantry, which BatchQuality cannot see. A caller that passes
+        // nothing gets no relevance test rather than a made-up one.
+        var batch = Batch(
+            ("Beef Tacos", "Mexican"),
+            ("Beef Fajitas", "Mexican"),
+            ("Beef Quesadillas", "Mexican"),
+            ("Beef Burritos", "Mexican"));
+
+        Assert.False(BatchQuality.Assess(batch, Request("Mexican"), 4, new QueryPlanningOptions()).Weak);
+    }
+
     private static GenerateRecipesRequest Request(string cuisine) => new()
     {
         Ingredients = [new IngredientInput("Beef", "500 g")],

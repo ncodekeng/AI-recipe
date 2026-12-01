@@ -140,7 +140,27 @@ public sealed partial class IngredientNormalizer
             .ToArray();
 
     private static readonly HashSet<string> PantryStaples =
-        ["salt", "black pepper", "water", "cooking oil", "olive oil"];
+    [
+        // Matched by exact equality, so every ordinary spelling has to be here. With only "salt",
+        // "black pepper", "water" and two oils, a publisher writing "pepper" or "sea salt" or "vegetable
+        // oil" was asking the customer to buy it -- which is why "cook with what I have" found nothing for
+        // a basket of eggs, butter and salt: near enough every egg recipe says "salt and pepper".
+        //
+        // Deliberately not phrase containment. "peppers" and "red pepper" are a vegetable somebody has to
+        // have, and "salted butter" is butter; treating either as a staple would tell a customer a recipe
+        // needs nothing bought when it needs a capsicum.
+        "salt", "sea salt", "table salt", "kosher salt", "fine salt", "flaky salt", "rock salt",
+        // Bare "pepper" is deliberately absent. It canonicalises to "bell pepper" (see the alias table
+        // above) because in a basket that is what somebody means, and a recipe line meaning the seasoning
+        // is indistinguishable from one meaning a capsicum without reading the direction of the comparison.
+        // Claiming it as a staple would tell a customer a recipe needs nothing bought when it needs a
+        // vegetable, so the ambiguity is left standing and recorded as a product decision.
+        "black pepper", "white pepper", "ground black pepper",
+        "freshly ground black pepper", "cracked black pepper",
+        "water", "cold water", "warm water", "hot water", "boiling water",
+        "oil", "cooking oil", "olive oil", "extra virgin olive oil", "vegetable oil",
+        "sunflower oil", "rapeseed oil", "canola oil", "neutral oil",
+    ];
 
     private static readonly string[] ProteinSearchTerms =
     [
@@ -232,6 +252,68 @@ public sealed partial class IngredientNormalizer
     }
 
     public bool IsPantryStaple(string ingredient) => PantryStaples.Contains(Normalize(ingredient));
+
+    /// <summary>
+    /// Is this line of a publisher's recipe something a kitchen already has?
+    ///
+    /// The same word means different things on each side of the comparison. "Pepper" in a basket is a
+    /// capsicum -- that is what somebody picked off a shelf -- and the alias table maps it that way, which
+    /// is right and is left alone. "Pepper" in an ingredient line is the seasoning, and reading it as a
+    /// vegetable made almost every egg recipe need shopping: "salt and pepper" appears in nearly all of
+    /// them. So the direction of the comparison decides, rather than a single global mapping.
+    ///
+    /// Only a line that reads as seasoning is treated as seasoning. A count, a preparation word, a colour
+    /// or the word bell all point at the vegetable, and anything still ambiguous stays a required
+    /// ingredient -- the conservative direction, because the promise is that nothing needs buying.
+    /// </summary>
+    public bool IsPantryStapleInRecipeLine(string ingredientLine)
+    {
+        if (IsPantryStaple(ingredientLine))
+        {
+            return true;
+        }
+
+        return ReadsAsSeasoningPepper(ingredientLine);
+    }
+
+    /// <summary>
+    /// "freshly ground pepper", "salt and pepper", "pepper, to taste" -- seasoning. Against "1 pepper,
+    /// chopped", "red pepper", "bell pepper", "2 peppers" -- the vegetable.
+    /// </summary>
+    private static bool ReadsAsSeasoningPepper(string ingredientLine)
+    {
+        var text = (ingredientLine ?? string.Empty).ToLowerInvariant();
+        if (!text.Contains("pepper", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Anything naming the vegetable outright, or counting it, or preparing it, is the vegetable.
+        foreach (var vegetable in new[]
+                 {
+                     "bell", "capsicum", "red pepper", "green pepper", "yellow pepper", "orange pepper",
+                     "sweet pepper", "chilli", "chili", "jalapeno", "scotch bonnet", "cayenne", "peppers",
+                     "chopped", "diced", "sliced", "deseeded", "de-seeded", "halved", "roasted", "charred",
+                 })
+        {
+            if (text.Contains(vegetable, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        // A counted pepper is a vegetable: "1 pepper", "2 large pepper".
+        if (System.Text.RegularExpressions.Regex.IsMatch(
+                text, @"\d+\s+[a-z ]*pepper",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+                TimeSpan.FromMilliseconds(100)))
+        {
+            return false;
+        }
+
+        // What is left reads as the seasoning: bare pepper, ground, cracked, "to taste", "salt and pepper".
+        return true;
+    }
 
     /// <summary>
     /// Is this the starch a dish is built on -- rice, pasta, potatoes, bread, noodles, tortillas?

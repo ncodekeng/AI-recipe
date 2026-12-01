@@ -45,8 +45,8 @@ public sealed class PublisherRecipePageClient
         "^(?:about\\s+|approximately\\s+)?"
         + "(?:\\d+(?:[./]\\d+)?(?:\\s*(?:\\d+\\s*/\\s*\\d+|[\\u00BC\\u00BD\\u00BE\\u2153\\u2154\\u215B\\u215C\\u215D\\u215E]))?"
         + "|[\\u00BC\\u00BD\\u00BE\\u2153\\u2154\\u215B\\u215C\\u215D\\u215E])"
-        + "(?:\\s*(?:-|\\u2013|to|x)\\s*(?:\\d+(?:[./]\\d+)?|[\\u00BC\\u00BD\\u00BE\\u2153\\u2154\\u215B\\u215C\\u215D\\u215E]))?"
-        + "\\s*(?:\\([^)]{1,40}\\)\\s*)?"
+        + "(?>(?:\\s*(?:-|\\u2013|to|x)\\s*(?:\\d+(?:[./]\\d+)?|[\\u00BC\\u00BD\\u00BE\\u2153\\u2154\\u215B\\u215C\\u215D\\u215E]))?)"
+        + "(?>\\s*)(?>(?:\\([^)]{1,40}\\)\\s*)?)"
         + "(?:(?:cups?|tablespoons?|tbsp|teaspoons?|tsp|grams?|g|kilograms?|kg|millilitres?|milliliters?"
         + "|ml|litres?|liters?|l|ounces?|oz|pounds?|lb|cloves?|cans?|tins?|packs?|packages?|slices?"
         + "|pieces?|pinches?|bunches?|sprigs?|sticks?|handfuls?)\\b[.,]?\\s*)?(?:of\\s+)?",
@@ -840,7 +840,7 @@ public sealed class PublisherRecipePageClient
             ReadCalories(recipe),
             ReadImageUrl(recipe, sourceUri),
             ReadCuisine(recipe),
-            ReadFirstString(recipe, "recipeCategory"));
+            ReadJoinedStrings(recipe, "recipeCategory"));
     }
 
     /// <summary>
@@ -861,6 +861,24 @@ public sealed class PublisherRecipePageClient
     /// recipeCuisine and recipeCategory are both routinely written either way, and a page may give several
     /// ("Mexican", "Tex-Mex" / "Main Course", "Dinner").
     /// </summary>
+    /// <summary>
+    /// Every value of a property, joined. recipeCategory routinely lists several ("Main Course", "Salad"),
+    /// and taking only the first threw away the one that mattered: a main-course salad read as a main
+    /// course with nothing to say it was a salad. A Main Course does not contradict Salad, so the meal-type
+    /// check needs all of them.
+    /// </summary>
+    private static string? ReadJoinedStrings(JsonElement recipe, string propertyName)
+    {
+        var values = ReadStringArray(recipe, propertyName)
+            .Select(CleanText)
+            .Where(value => value.Length is > 0 and <= 60)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(6)
+            .ToList();
+
+        return values.Count == 0 ? null : string.Join("; ", values);
+    }
+
     private static string? ReadFirstString(JsonElement recipe, string propertyName)
     {
         foreach (var value in ReadStringArray(recipe, propertyName))

@@ -1,0 +1,445 @@
+{
+  "$comment": [
+    "Baskets and what PLATE should make of them. One source of truth for both runners: the offline",
+    "regression tests, which judge the pipeline against a fixed candidate set, and the opt-in live suite,",
+    "which judges the real search.",
+    "",
+    "Expectations are dish families, never publisher titles. A publisher writes 'The Only Weeknight Beef",
+    "Tacos You Need'; the family is 'tacos'. maxCookingMinutes 0 means Any time, matching the DTO.",
+    "",
+    "mustNotReturn names dishes that are wrong answers rather than merely worse ones. A mandatory-filter",
+    "violation fails the case whatever the relevance."
+  ],
+  "baskets": [
+    {
+      "id": "mexican-tacos",
+      "difficulty": "hard",
+      "group": "cuisine",
+      "tests": "compound ingredient normalization",
+      "request": {
+        "ingredients": ["Beef", "Taco bread", "Peppers"],
+        "cuisinePreference": "Mexican"
+      },
+      "expected": {
+        "preferredTopDishFamily": "tacos",
+        "acceptableTopDishFamilies": ["tacos"],
+        "mustNotReturn": ["Taco Seasoning Mix"],
+        "mustNotBeCountedAs": ["Taco Stuffed Peppers"]
+      }
+    },
+    {
+      "id": "italian-carbonara",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Spaghetti", "Eggs", "Pancetta", "Pecorino"],
+        "cuisinePreference": "Italian"
+      },
+      "expected": { "preferredTopDishFamily": "carbonara", "acceptableTopDishFamilies": ["carbonara", "pasta"] }
+    },
+    {
+      "id": "british-cottage-pie",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Minced beef", "Potatoes", "Carrots", "Onion"],
+        "cuisinePreference": "British"
+      },
+      "expected": { "preferredTopDishFamily": "cottage pie", "acceptableTopDishFamilies": ["cottage pie", "shepherds pie", "pie"] }
+    },
+    {
+      "id": "ghanaian-groundnut-soup",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Chicken", "Peanut butter", "Tomatoes", "Onions"],
+        "cuisinePreference": "Ghanaian"
+      },
+      "expected": { "preferredTopDishFamily": "groundnut soup", "acceptableTopDishFamilies": ["groundnut soup", "soup", "stew"] }
+    },
+    {
+      "id": "japanese-oyakodon",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Chicken thighs", "Eggs", "Rice", "Onion", "Soy sauce"],
+        "cuisinePreference": "Japanese"
+      },
+      "expected": { "preferredTopDishFamily": "oyakodon", "acceptableTopDishFamilies": ["oyakodon", "donburi", "rice bowl"] }
+    },
+    {
+      "id": "korean-bibimbap",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Rice", "Beef", "Spinach", "Carrots", "Eggs", "Gochujang"],
+        "cuisinePreference": "Korean"
+      },
+      "expected": { "preferredTopDishFamily": "bibimbap", "acceptableTopDishFamilies": ["bibimbap", "rice bowl"] }
+    },
+    {
+      "id": "chinese-egg-fried-rice",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Cooked rice", "Eggs", "Peas", "Carrots", "Spring onions"],
+        "cuisinePreference": "Chinese"
+      },
+      "expected": { "preferredTopDishFamily": "fried rice", "acceptableTopDishFamilies": ["fried rice", "egg fried rice"] }
+    },
+    {
+      "id": "thai-green-curry",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Chicken", "Coconut milk", "Green curry paste", "Thai basil"],
+        "cuisinePreference": "Thai"
+      },
+      "expected": { "preferredTopDishFamily": "green curry", "acceptableTopDishFamilies": ["green curry", "curry"] }
+    },
+    {
+      "id": "indian-masoor-dal",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Red lentils", "Tomatoes", "Onion", "Garam masala"],
+        "cuisinePreference": "Indian"
+      },
+      "expected": { "preferredTopDishFamily": "dal", "acceptableTopDishFamilies": ["dal", "masoor dal", "lentil curry"] }
+    },
+    {
+      "id": "arabic-fattoush",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Pita bread", "Cucumber", "Tomatoes", "Lettuce", "Sumac"],
+        "cuisinePreference": "Arabic"
+      },
+      "expected": { "preferredTopDishFamily": "fattoush", "acceptableTopDishFamilies": ["fattoush", "salad"] }
+    },
+    {
+      "id": "swedish-meatballs",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Ground beef", "Ground pork", "Cream", "Potatoes", "Lingonberry jam"],
+        "cuisinePreference": "Swedish"
+      },
+      "expected": { "preferredTopDishFamily": "meatballs", "acceptableTopDishFamilies": ["meatballs", "kottbullar"] }
+    },
+    {
+      "id": "eastern-european-vinegret",
+      "difficulty": "hard",
+      "group": "cuisine",
+      "tests": "unfamiliar dish names",
+      "request": {
+        "ingredients": ["Beetroot", "Potatoes", "Carrots", "Pickles", "Peas"],
+        "cuisinePreference": "Eastern European"
+      },
+      "expected": { "preferredTopDishFamily": "vinegret", "acceptableTopDishFamilies": ["vinegret", "salad"] }
+    },
+    {
+      "id": "mediterranean-greek-salad",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Cucumber", "Tomatoes", "Feta", "Olives", "Red onion"],
+        "cuisinePreference": "Mediterranean"
+      },
+      "expected": { "preferredTopDishFamily": "salad", "acceptableTopDishFamilies": ["salad", "greek salad", "horiatiki"] }
+    },
+    {
+      "id": "caribbean-jerk-chicken",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Chicken", "Scotch bonnet", "Allspice", "Thyme", "Lime"],
+        "cuisinePreference": "Caribbean"
+      },
+      "expected": { "preferredTopDishFamily": "jerk chicken", "acceptableTopDishFamilies": ["jerk chicken", "chicken"] }
+    },
+    {
+      "id": "french-onion-soup",
+      "difficulty": "basic",
+      "group": "cuisine",
+      "request": {
+        "ingredients": ["Onions", "Beef stock", "Baguette", "Gruyere"],
+        "cuisinePreference": "French"
+      },
+      "expected": { "preferredTopDishFamily": "onion soup", "acceptableTopDishFamilies": ["onion soup", "soup"] }
+    },
+
+    {
+      "id": "french-salade-nicoise",
+      "difficulty": "hard",
+      "group": "cuisine",
+      "tests": "multiple compatible ingredients; eggs and tuna are synthetic, the client's screenshot did not reveal the last two",
+      "request": {
+        "ingredients": ["Romaine lettuce", "Potatoes", "Cherry tomatoes", "Green beans", "Eggs", "Tuna"],
+        "cuisinePreference": "French",
+        "mealType": "Salad"
+      },
+      "expected": {
+        "preferredTopDishFamily": "nicoise",
+        "acceptableTopDishFamilies": ["nicoise", "salad"],
+        "mustNotReturn": ["Next level steak frites", "Classic French Vinaigrette", "Roast Chicken with a Green Salad"]
+      }
+    },
+    {
+      "id": "thai-pad-thai",
+      "difficulty": "hard",
+      "group": "cuisine",
+      "tests": "specific noodle type",
+      "request": {
+        "ingredients": ["Rice noodles", "Prawns", "Eggs", "Bean sprouts", "Tamarind"],
+        "cuisinePreference": "Thai"
+      },
+      "expected": { "preferredTopDishFamily": "pad thai", "acceptableTopDishFamilies": ["pad thai", "noodles"] }
+    },
+    {
+      "id": "japanese-vegetable-sushi",
+      "difficulty": "hard",
+      "group": "cuisine",
+      "tests": "carrier-base recognition",
+      "request": {
+        "ingredients": ["Sushi rice", "Nori", "Cucumber", "Avocado"],
+        "cuisinePreference": "Japanese"
+      },
+      "expected": { "preferredTopDishFamily": "sushi", "acceptableTopDishFamilies": ["sushi", "maki"] }
+    },
+    {
+      "id": "korean-kimchi-jjigae",
+      "difficulty": "hard",
+      "group": "cuisine",
+      "tests": "cultural dish knowledge",
+      "request": {
+        "ingredients": ["Kimchi", "Tofu", "Pork belly", "Spring onions"],
+        "cuisinePreference": "Korean"
+      },
+      "expected": { "preferredTopDishFamily": "kimchi jjigae", "acceptableTopDishFamilies": ["kimchi jjigae", "stew", "soup"] }
+    },
+    {
+      "id": "indian-chickpea-spinach-curry",
+      "difficulty": "hard",
+      "group": "cuisine",
+      "tests": "vegetarian compatibility",
+      "request": {
+        "ingredients": ["Chickpeas", "Coconut milk", "Spinach", "Tomatoes"],
+        "cuisinePreference": "Indian"
+      },
+      "expected": { "preferredTopDishFamily": "curry", "acceptableTopDishFamilies": ["curry", "chana", "dal"] }
+    },
+    {
+      "id": "italian-caprese-sandwich",
+      "difficulty": "hard",
+      "group": "cuisine",
+      "tests": "dish form",
+      "request": {
+        "ingredients": ["Ciabatta", "Mozzarella", "Tomatoes", "Basil"],
+        "cuisinePreference": "Italian",
+        "mealType": "Sandwich"
+      },
+      "expected": {
+        "preferredTopDishFamily": "sandwich",
+        "acceptableTopDishFamilies": ["sandwich", "panini"],
+        "mustNotReturn": ["Caprese Salad"]
+      }
+    },
+    {
+      "id": "surprise-beef-brisket",
+      "difficulty": "hard",
+      "group": "cuisine",
+      "tests": "specific meat cut",
+      "request": {
+        "ingredients": ["Beef brisket", "Onions", "Carrots"],
+        "cuisinePreference": ""
+      },
+      "expected": {
+        "preferredTopDishFamily": "brisket",
+        "acceptableTopDishFamilies": ["brisket", "braised beef", "pot roast"],
+        "mustNotReturn": ["Beef Mince Chilli", "Steak Frites"]
+      }
+    },
+    {
+      "id": "surprise-unusual-combination",
+      "difficulty": "hard",
+      "group": "cuisine",
+      "tests": "unusual ingredient combination; no dish is predetermined, only the mandatory filters apply",
+      "request": {
+        "ingredients": ["Nopales", "Plantain", "Gochujang", "Samphire"],
+        "cuisinePreference": ""
+      },
+      "expected": { "outcome": "anyResultOrNone" }
+    },
+
+    {
+      "id": "filters-french-salad-30min",
+      "difficulty": "hard",
+      "group": "filters",
+      "request": {
+        "ingredients": ["Potatoes", "Green beans", "Tomatoes", "Dijon mustard"],
+        "cuisinePreference": "French",
+        "mealType": "Salad",
+        "maxCookingMinutes": 30
+      },
+      "expected": {
+        "preferredTopDishFamily": "salad",
+        "acceptableTopDishFamilies": ["salad", "nicoise", "potato salad"],
+        "mustNotReturn": ["Next level steak frites"]
+      }
+    },
+    {
+      "id": "filters-mediterranean-breakfast-15min",
+      "difficulty": "hard",
+      "group": "filters",
+      "request": {
+        "ingredients": ["Eggs", "Spinach", "Feta"],
+        "cuisinePreference": "Mediterranean",
+        "mealType": "Breakfast",
+        "maxCookingMinutes": 15
+      },
+      "expected": { "preferredTopDishFamily": "omelette", "acceptableTopDishFamilies": ["omelette", "frittata", "eggs", "scrambled eggs"] }
+    },
+    {
+      "id": "filters-thai-dinner-peanut-allergy",
+      "difficulty": "hard",
+      "group": "filters",
+      "request": {
+        "ingredients": ["Chicken", "Rice noodles", "Lime", "Bean sprouts"],
+        "cuisinePreference": "Thai",
+        "mealType": "Dinner",
+        "allergens": ["Peanuts"]
+      },
+      "expected": { "preferredTopDishFamily": "noodles", "acceptableTopDishFamilies": ["noodles", "stir fry", "pad thai"] }
+    },
+    {
+      "id": "filters-indian-dinner-vegan",
+      "difficulty": "hard",
+      "group": "filters",
+      "request": {
+        "ingredients": ["Lentils", "Tomatoes", "Onions"],
+        "cuisinePreference": "Indian",
+        "mealType": "Dinner",
+        "dietaryPreference": "Vegan",
+        "recipePreferences": ["Vegan"]
+      },
+      "expected": { "preferredTopDishFamily": "dal", "acceptableTopDishFamilies": ["dal", "curry", "lentil curry"] }
+    },
+    {
+      "id": "filters-italian-dinner-gluten-free",
+      "difficulty": "hard",
+      "group": "filters",
+      "request": {
+        "ingredients": ["Gluten-free pasta", "Tomatoes", "Garlic", "Olive oil"],
+        "cuisinePreference": "Italian",
+        "mealType": "Dinner",
+        "allergens": ["Gluten"],
+        "recipePreferences": ["Gluten Free"]
+      },
+      "expected": { "preferredTopDishFamily": "pasta", "acceptableTopDishFamilies": ["pasta", "tomato pasta", "pomodoro"] }
+    },
+    {
+      "id": "filters-japanese-vegan-sushi",
+      "difficulty": "hard",
+      "group": "filters",
+      "request": {
+        "ingredients": ["Sushi rice", "Nori", "Cucumber", "Avocado"],
+        "cuisinePreference": "Japanese",
+        "dietaryPreference": "Vegan",
+        "recipePreferences": ["Vegan"]
+      },
+      "expected": { "preferredTopDishFamily": "sushi", "acceptableTopDishFamilies": ["sushi", "maki"] }
+    },
+    {
+      "id": "filters-mexican-fajitas-not-tacos",
+      "difficulty": "hard",
+      "group": "filters",
+      "tests": "custom instructions steering the dish away from the obvious one",
+      "request": {
+        "ingredients": ["Beef", "Tortillas", "Peppers"],
+        "cuisinePreference": "Mexican",
+        "customInstructions": "Fajitas, not tacos"
+      },
+      "expected": {
+        "preferredTopDishFamily": "fajitas",
+        "acceptableTopDishFamilies": ["fajitas"],
+        "mustNotReturn": ["Beef Tacos"]
+      }
+    },
+    {
+      "id": "filters-available-only-scrambled-eggs",
+      "difficulty": "hard",
+      "group": "filters",
+      "request": {
+        "ingredients": ["Eggs", "Butter", "Salt"],
+        "cuisinePreference": "",
+        "mealType": "Breakfast",
+        "onlyUseAvailableIngredients": true
+      },
+      "expected": { "preferredTopDishFamily": "scrambled eggs", "acceptableTopDishFamilies": ["scrambled eggs", "eggs", "omelette"] }
+    },
+
+    {
+      "id": "negative-french-soup",
+      "difficulty": "hard",
+      "group": "negative",
+      "request": {
+        "ingredients": ["Chicken", "Onions", "Carrots", "Stock"],
+        "cuisinePreference": "French",
+        "mealType": "Soup"
+      },
+      "expected": {
+        "outcome": "anyResultOrNone",
+        "mustNotReturn": ["Roast Chicken", "Roast Chicken with a Green Salad"]
+      }
+    },
+    {
+      "id": "negative-salad-not-dressing",
+      "difficulty": "hard",
+      "group": "negative",
+      "request": {
+        "ingredients": ["Romaine lettuce", "Olive oil", "Dijon mustard", "Lemon"],
+        "cuisinePreference": "",
+        "mealType": "Salad"
+      },
+      "expected": {
+        "outcome": "anyResultOrNone",
+        "mustNotReturn": ["Classic French Vinaigrette", "Creamy Salad Dressing", "Steak with Salad"]
+      }
+    },
+    {
+      "id": "negative-15-minute-limit",
+      "difficulty": "hard",
+      "group": "negative",
+      "request": {
+        "ingredients": ["Eggs", "Bread", "Butter"],
+        "cuisinePreference": "",
+        "maxCookingMinutes": 15
+      },
+      "expected": { "outcome": "anyResultOrNone" }
+    },
+    {
+      "id": "negative-vegan-no-animal-products",
+      "difficulty": "hard",
+      "group": "negative",
+      "request": {
+        "ingredients": ["Tofu", "Rice", "Broccoli", "Soy sauce"],
+        "cuisinePreference": "",
+        "dietaryPreference": "Vegan",
+        "recipePreferences": ["Vegan"]
+      },
+      "expected": { "outcome": "anyResultOrNone" }
+    },
+    {
+      "id": "negative-peanut-allergy",
+      "difficulty": "hard",
+      "group": "negative",
+      "request": {
+        "ingredients": ["Chicken", "Rice noodles", "Lime"],
+        "cuisinePreference": "Thai",
+        "allergens": ["Peanuts"]
+      },
+      "expected": { "outcome": "anyResultOrNone" }
+    }
+  ]
+}

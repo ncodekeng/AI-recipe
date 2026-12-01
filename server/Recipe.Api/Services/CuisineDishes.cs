@@ -491,7 +491,21 @@ public static class CuisineDishes
             return dishes;
         }
 
-        return dishes
+        // A shape of dish is a different kind of answer from an occasion. Asked for a salad, a dish this
+        // table records as a soup is not a worse salad, it is not one -- so it leaves discovery altogether
+        // rather than sorting to the bottom and still being searched for. Dishes the table says nothing
+        // about stay eligible: silence is not a contradiction, and most of the table is silent.
+        var candidates = MealTypeFit.IsStrictDishForm(mealType)
+            ? dishes.Where(dish =>
+                dish.MealTypes.Length == 0 ||
+                dish.MealTypes.Contains(mealType!.Trim(), StringComparer.OrdinalIgnoreCase)).ToArray()
+            : dishes;
+        if (candidates.Length == 0)
+        {
+            candidates = dishes;
+        }
+
+        return candidates
             .Select((dish, index) => (dish, index, score: Score(dish, basketConcepts, mealType)))
             .OrderByDescending(entry => entry.score)
             .ThenBy(entry => entry.index)
@@ -506,11 +520,19 @@ public static class CuisineDishes
             : dish.CoreIngredients.Count(basketConcepts.Contains);
         score += 0.5d * dish.CompatibleIngredients.Count(basketConcepts.Contains);
 
-        if (!string.IsNullOrWhiteSpace(mealType) &&
-            dish.MealTypes.Length > 0 &&
-            !dish.MealTypes.Contains(mealType.Trim(), StringComparer.OrdinalIgnoreCase))
+        if (!string.IsNullOrWhiteSpace(mealType) && dish.MealTypes.Length > 0)
         {
-            score *= 0.5d;
+            if (dish.MealTypes.Contains(mealType.Trim(), StringComparer.OrdinalIgnoreCase))
+            {
+                // Recorded as the thing that was asked for, so it leads the queries rather than merely
+                // surviving them. This is what makes the meal type steer discovery instead of being a word
+                // appended to whatever the basket suggested.
+                score += 1d;
+            }
+            else
+            {
+                score *= 0.5d;
+            }
         }
 
         return score;
