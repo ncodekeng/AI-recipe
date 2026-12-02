@@ -3,21 +3,23 @@
 Handover for a fresh session. Everything described here is committed on `v2`, ending with this handover's own
 commit, and not pushed. The release candidate is built and waiting for staging approval.
 
-Last updated: 1 December 2026. Available-only 422 resolved; discovery quality diagnosed, see A2/A3.
+Last updated: 2 December 2026. Available-only 422 resolved; discovery quality diagnosed, see A2/A3.
 French plus Salad resolved and verified live, see "French salads" under confirmed root causes.
 Release candidate: see "Final acceptance" and "Known limitations at release".
+Query planning: see "LLM query planner" below. The production default is still `Deterministic`;
+nothing in that work is wired to a live search and no Serper credit was spent on it.
 
 ## State
 
 | | |
 |---|---|
 | Offline basket acceptance | 36/36 |
-| Backend tests | 839 passing |
+| Backend tests | 881 passing |
 | Frontend tests | 362 passing |
 | Live acceptance | 8/10 hard cases, plus 5/5 release baskets, zero mandatory-filter violations |
 | Serper credits left | see "Budget" below |
 | Uncommitted | nothing; `v2` is clean and not pushed |
-| Provider / planner | `GoogleSearch` / `Deterministic` |
+| Provider / planner | `GoogleSearch` / `Deterministic` (unchanged; the LLM planner is still offline) |
 | Deployment | not authorised |
 
 ## Commands
@@ -422,8 +424,56 @@ and stop the previous instance before starting another.
 
 The previous session's 8 were already inside the 72, so they are not double counted.
 
-Rate is **4 credits per request** (one per planned query, four queries per batch). An earlier estimate
-of 12 per request was wrong.
+Rate is **4 credits per request** in the shipped configuration: `ImageSearch` at ten results is one
+billable request per planned query, and a batch plans four. An earlier estimate of 12 per request was
+wrong.
+
+**The ledger counted queries, not requests, until 2 December.** In `Combined` mode each query asks both
+indexes, which is two billable requests, so a ceiling of 23 would have permitted 46; a request for more
+than ten results is also charged as more than one. Both are now counted, the default configuration comes
+to exactly what it did before, and every response's own `credits` figure is added up beside the claim and
+surfaced on `/api/status` as `serperCreditsReported`. **If the two diverge on the next live run, Serper's
+number is the one to believe** — the claim is a calculation made before the request goes out.
+
+## LLM query planner
+
+Offline work of 2 December 2026. Query generation only, **zero Serper credits**, and the production
+default untouched.
+
+**Three faults in the validator, all fixed and committed.** It never checked the meal type, so a roast
+and a gratin came back for a Salad with the plan reported valid. Its diversity rule had the sign wrong on
+a strict dish form: four salads were rejected as "salad, salad, salad" while a Salad plan holding a roast
+and a stew passed, because those are different families -- compliance punished, violation rewarded. And it
+believed the model's `dish_family` label, which the model fills with occasions: 13 of 31 ordinary plans
+were refused for colliding families of "breakfast, breakfast, breakfast" and "egg dish, egg dish".
+
+**A panini is now a sandwich** in the three places that judge one, which was the last strict dish form the
+improved prompt could not satisfy. Bruschetta, crostini and focaccia are deliberately still not
+sandwiches.
+
+**Measured over 38 baskets** (the 36 fixtures plus the two live French salad requests), four arms:
+
+| | usable plans | strict form | basket coverage | names a dish |
+|---|---|---|---|---|
+| A deterministic, as shipped | 37/38 | 7/7 | 0.31 | 3.45 |
+| D ingredient-led deterministic | 38/38 | 7/7 | 1.00 | 1.08 |
+| B existing model prompt | 24/38 | 2/7 | 0.99 | 2.62 |
+| C improved model prompt | 25/38 | 6/7 | 0.99 | 2.08 |
+
+Every accepted model plan is free of mandatory-filter violations. A's one flaw is a greek salad
+offered for a Mediterranean breakfast. C's single strict-form failure is "French chicken potage", which is a soup: the table knows no French word
+for one. **Soup spellings are the panini fix again, in another kitchen, and are not done.**
+
+The ordinary-basket rejections that remain are all genuine family collisions on baskets with one obvious
+dish -- two sushi queries for sushi rice and nori, two pasta queries for gluten-free pasta, two onion soup
+queries for onions and gruyere. Whether a basket with one obvious dish may spend more than one query on it
+is a product decision and has not been taken.
+
+Arm D is the finding to weigh: a dictionary planner phrased ingredient-first clears every target, costs
+nothing and adds no latency, but names a real culinary dish about once per plan where the model names two.
+The harness is `server/Recipe.Api.Tests/LlmPromptExperiment.cs`; it also replays captured plans through
+the current validator, which is the only way to tell a validation change from a model that answered
+differently this morning.
 
 ## Constraints to honour
 
