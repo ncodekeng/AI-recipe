@@ -75,7 +75,7 @@ public static class RecipeDishConcept
         // beef casserole two different dinners in the same batch; a diner would call both of them stew.
         ("curry", ["curry"]), ("stew", ["stew", "casserole", "hotpot"]),
         ("soup", ["soup", "broth"]), ("salad", ["salad"]),
-        ("sandwich", ["sandwich", "toastie"]), ("burger", ["burger"]), ("wrap", ["wrap"]),
+        ("sandwich", ["sandwich", "toastie", "panini", "panino"]), ("burger", ["burger"]), ("wrap", ["wrap"]),
         ("taco", ["taco"]), ("burrito", ["burrito"]), ("pie", ["pie", "pasty"]), ("tart", ["tart"]),
         ("quiche", ["quiche"]), ("frittata", ["frittata", "omelette"]), ("pancake", ["pancake"]),
         ("fritter", ["fritter"]), ("risotto", ["risotto"]), ("paella", ["paella"]),

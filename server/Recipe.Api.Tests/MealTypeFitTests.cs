@@ -190,6 +190,55 @@ public sealed class MealTypeFitTests
         Assert.Equal(accepted, MealTypeFit.Assess(mealType, null, title).Accepted);
     }
 
+    // ---- A panini is a sandwich ---------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("Caprese Panini with Mozzarella and Tomato")]
+    [InlineData("Chicken Pesto Panini")]
+    [InlineData("Grilled Panino with Prosciutto")]
+    [InlineData("Cheese and Ham Toastie")]
+    public void A_panini_is_a_sandwich(string title)
+    {
+        // Measured on 2 December 2026: the Italian sandwich basket -- ciabatta, mozzarella, tomatoes,
+        // basil -- was the one strict-form request the improved query planner could not satisfy. It asked
+        // for the dish that basket most obviously makes, and this gate answered that nothing established
+        // the page was a sandwich, because nothing in the app knew what a panini is.
+        var verdict = MealTypeFit.Assess("Sandwich", null, title);
+
+        Assert.True(verdict.Accepted, verdict.Reason);
+    }
+
+    [Theory]
+    [InlineData("Tomato and Basil Bruschetta")]
+    [InlineData("Crostini with Ricotta and Honey")]
+    [InlineData("Garlic Focaccia")]
+    [InlineData("Cheese on Toast with a Side Salad")]
+    public void Bread_under_a_topping_is_not_a_sandwich(string title)
+    {
+        // The other half of the same change, and the half that matters: the point was to recognise one
+        // dish, not to make the filter easier to pass. Bruschetta and crostini are toppings on an open
+        // slice, which is why a publisher files them under antipasti.
+        Assert.False(MealTypeFit.Assess("Sandwich", null, title).Accepted);
+    }
+
+    [Fact]
+    public void A_panini_is_not_a_salad()
+    {
+        // The knowledge has to cut both ways, or it is just a looser filter. The table records a panini as
+        // a sandwich, so a Salad request must refuse one outright rather than merely fail to place it.
+        var verdict = MealTypeFit.Assess("Salad", null, "Caprese Panini");
+
+        Assert.Equal(MealTypeStanding.ConfirmedMismatch, verdict.Standing);
+    }
+
+    [Fact]
+    public void The_sandwich_a_publisher_categorises_as_a_panini_is_a_sandwich()
+    {
+        var verdict = MealTypeFit.Assess("Sandwich", "Lunch; Panini", "Mozzarella and Tomato Ciabatta");
+
+        Assert.Equal(MealTypeStanding.Confirmed, verdict.Standing);
+    }
+
     [Fact]
     public void Strict_forms_and_occasions_are_told_apart()
     {

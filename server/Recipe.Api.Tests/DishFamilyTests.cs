@@ -349,4 +349,16 @@ public sealed class DishFamilyTests
         "coral",
         SourceName: "Publisher",
         SourceUrl: "https://publisher.example.test/recipe");
+
+    [Fact]
+    public void A_panini_and_a_sandwich_are_one_dinner()
+    {
+        // Same batch, same dinner: a chicken panini beside a chicken sandwich is one thing to eat twice.
+        Assert.Equal("sandwich", DishFamily.Of("Caprese Panini with Mozzarella"));
+        Assert.Equal("sandwich", DishFamily.Of("Grilled Chicken Sandwich"));
+        Assert.True(DishFamily.AlreadyRepresented("Chicken Panini", ["Grilled Chicken Sandwich"]));
+
+        // And bruschetta is not, so the batch can still hold both.
+        Assert.False(DishFamily.AlreadyRepresented("Tomato Bruschetta", ["Grilled Chicken Sandwich"]));
+    }
 }

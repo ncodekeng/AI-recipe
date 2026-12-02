@@ -63,6 +63,34 @@ public static class MealTypeFit
     private static readonly string[] Occasions = ["Breakfast", "Lunch", "Dinner", "Snack"];
 
     /// <summary>
+    /// The words a publisher writes for a dish form, where the form's own name is not the only one.
+    ///
+    /// A panini is a sandwich -- a filling between bread, grilled -- and nothing here knew that, so
+    /// "Caprese Panini with Mozzarella and Tomato" was turned down for a Sandwich request because nothing
+    /// established what it was. Measured on 2 December 2026 across 38 baskets, that was the last strict
+    /// form the query planner could not satisfy: the one dish an Italian sandwich basket most obviously
+    /// makes was unknown to the app.
+    ///
+    /// Deliberately short, and deliberately not a list of things served on bread. Bruschetta and crostini
+    /// are toppings on an open slice, which a publisher files under antipasti; counting those as
+    /// sandwiches would buy acceptance by weakening the filter, which is the opposite of the point.
+    /// </summary>
+    private static readonly (string Form, string[] Words)[] FormSpellings =
+    [
+        ("Salad", ["salad"]),
+        ("Soup", ["soup"]),
+        ("Sandwich", ["sandwich", "panini", "panino", "toastie"]),
+    ];
+
+    /// <summary>Every word that states this form, the form's own name included.</summary>
+    private static string[] SpellingsOf(string form)
+    {
+        var match = FormSpellings.FirstOrDefault(entry =>
+            entry.Form.Equals(form.Trim(), StringComparison.OrdinalIgnoreCase));
+        return match.Words ?? [form.Trim().ToLowerInvariant()];
+    }
+
+    /// <summary>
     /// Words that put the form word behind a joining word, which makes it what the dish is served with
     /// rather than what it is. "Roast Chicken with a Green Salad" is a chicken; "Chicken Avocado Salad" is
     /// a salad. Looked for anywhere before the form word, not just immediately before it -- "with a green"
@@ -123,7 +151,8 @@ public static class MealTypeFit
             .Select(value => value.ToLowerInvariant())
             .ToArray();
         var namesTheForm = IsStrictDishForm(asked) &&
-                           stated.Any(value => value.Contains(asked.ToLowerInvariant(), StringComparison.Ordinal));
+                           stated.Any(value => SpellingsOf(asked)
+                               .Any(word => value.Contains(word, StringComparison.Ordinal)));
 
         if (!namesTheForm && stated.Any(value => ComponentWords.Any(word => value.Contains(word, StringComparison.Ordinal))))
         {
@@ -154,7 +183,8 @@ public static class MealTypeFit
         // 1. The publisher's own category, where they stated it. Several may be listed, and one of them
         //    naming the form settles it even when another says Main Course -- a main-course salad is a
         //    salad, which is the case the client asked to keep eligible.
-        if (categories.Contains(form, StringComparison.Ordinal))
+        var spellings = SpellingsOf(asked);
+        if (spellings.Any(word => categories.Contains(word, StringComparison.Ordinal)))
         {
             return new Verdict(
                 MealTypeStanding.Confirmed,
@@ -174,7 +204,7 @@ public static class MealTypeFit
         // 3. Another form stated outright is a contradiction: a soup is not a salad.
         var otherForm = DishForms.FirstOrDefault(other =>
             !other.Equals(asked, StringComparison.OrdinalIgnoreCase) &&
-            (categories.Contains(other.ToLowerInvariant(), StringComparison.Ordinal) ||
+            (SpellingsOf(other).Any(word => categories.Contains(word, StringComparison.Ordinal)) ||
              declared.Any(value => value.Equals(other, StringComparison.OrdinalIgnoreCase))));
         if (otherForm is not null)
         {
@@ -186,7 +216,18 @@ public static class MealTypeFit
 
         // 4. The title, read for structure rather than as keywords. The form word heading the dish is the
         //    dish; the same word behind a joining word is what it is served with.
-        var position = headline.IndexOf(form, StringComparison.Ordinal);
+        var position = -1;
+        var named = form;
+        foreach (var word in spellings)
+        {
+            var at = headline.IndexOf(word, StringComparison.Ordinal);
+            if (at >= 0 && (position < 0 || at < position))
+            {
+                position = at;
+                named = word;
+            }
+        }
+
         if (position >= 0)
         {
             var before = headline[..position];
@@ -198,11 +239,11 @@ public static class MealTypeFit
                 return new Verdict(
                     MealTypeStanding.ConfirmedMismatch,
                     $"title={headline}",
-                    $"served with {form}, rather than being one");
+                    $"served with {named}, rather than being one");
             }
 
             // "Salad dressing" names the part, not the dish, and a title is the only place that shows.
-            var after = headline[(position + form.Length)..]
+            var after = headline[(position + named.Length)..]
                 .Split([' ', ',', '-'], StringSplitOptions.RemoveEmptyEntries)
                 .FirstOrDefault();
             if (after is not null && ComponentWords.Contains(after, StringComparer.Ordinal))
@@ -210,13 +251,13 @@ public static class MealTypeFit
                 return new Verdict(
                     MealTypeStanding.ConfirmedMismatch,
                     $"title={headline}",
-                    $"a {form} {after} is a part of one, not one");
+                    $"a {named} {after} is a part of one, not one");
             }
 
             return new Verdict(
                 MealTypeStanding.Confirmed,
                 $"title={headline}",
-                $"the title names this a {form}");
+                $"the title names this a {named}");
         }
 
         // 5. Nothing established it. Strict, so that is a refusal rather than the benefit of the doubt.

@@ -98,6 +98,13 @@ public static class CuisineDishes
             D("osso buco", ["beef"], ["carrot", "tomato"], method: "braise"),
             D("saltimbocca", ["pork"], ["parmesan"], method: "fry"),
             D("caprese salad", ["mozzarella", "tomato"], [], method: "raw", meals: ["Lunch", "Salad"]),
+            // A panini is a sandwich, and nothing in the app knew it. Measured on 2 December 2026
+            // across 38 baskets, the Italian sandwich basket was the one strict-form request the
+            // improved planner still could not satisfy: it proposed the dish an Italian sandwich
+            // basket most obviously makes, and the Sandwich filter answered that nothing
+            // established it was a sandwich. Grilled rather than assembled, hence its own entry.
+            D("panini", ["bread"], ["mozzarella", "tomato"], ["panino"], "grill",
+                meals: ["Sandwich", "Lunch"], form: "sandwich"),
             D("pizza", ["mozzarella", "plain flour"], ["tomato"], method: "bake"),
             D("traybake", [], ["bell pepper", "courgette"], method: "roast"),
         ]),
@@ -630,7 +637,7 @@ public static class CuisineDishes
     private static readonly (string Carrier, string[] Forms)[] CarrierForms =
     [
         ("tortilla", ["taco", "wrap", "burrito"]),
-        ("bread", ["sandwich", "toastie"]),
+        ("bread", ["sandwich", "toastie", "panini"]),
     ];
 
     public static IReadOnlyList<string> ImpliedForms(string? dishName)
