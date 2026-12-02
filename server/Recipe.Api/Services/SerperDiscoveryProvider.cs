@@ -67,16 +67,24 @@ public sealed class SerperDiscoveryProvider : IRecipeDiscoveryProvider
             return [];
         }
 
+        var perQuery = Math.Clamp(resultsPerQuery, 1, 20);
+        var imagesPerQuery = Math.Clamp(_options.ImageResultsPerQuery, 1, 20);
+
         // Before the requests go out, and before every batch -- a retry and a quality fallback each come
         // back through here, which is why the budget cannot be kept by the caller.
-        if (!_ledger.TryClaim(queries.Count, out var refusal))
+        //
+        // One claim per billable request, not per query. A query asks every endpoint the mode uses, so in
+        // Combined mode it is two requests and two charges; and a request for more than ten results is
+        // charged as more than one, which is why the page count is in the sum rather than assumed to be
+        // one. The shipped ImageSearch mode with ten results comes to exactly what it did before.
+        var claim =
+            (_options.UsesWebSearch ? queries.Count * BillablePages(perQuery) : 0) +
+            (_options.UsesImageSearch ? queries.Count * BillablePages(imagesPerQuery) : 0);
+        if (!_ledger.TryClaim(claim, out var refusal))
         {
             _logger.LogWarning("SERPER BUDGET {Refusal}", refusal);
             throw new SerperBudgetExhaustedException(refusal);
         }
-
-        var perQuery = Math.Clamp(resultsPerQuery, 1, 20);
-        var imagesPerQuery = Math.Clamp(_options.ImageResultsPerQuery, 1, 20);
 
         // One gate across both endpoints, not one each: the limit exists to bound how hard PLATE leans on
         // Serper at once, and two gates of four would quietly make it eight.
@@ -133,16 +141,24 @@ public sealed class SerperDiscoveryProvider : IRecipeDiscoveryProvider
 
         _logger.LogInformation(
             "GOOGLE DISCOVERY mode={Mode} queries={QueryCount} web={Web} images={Images} "
-            + "overlap={Overlap} unique={UniqueCount}",
+            + "overlap={Overlap} unique={UniqueCount} creditsClaimed={Claimed} creditsReported={Reported}",
             _options.DiscoveryMode,
             queries.Count,
             web.Count,
             images.Count,
             web.Count + images.Count - candidates.Count,
-            candidates.Count);
+            candidates.Count,
+            claim,
+            _ledger.Reported);
 
         return candidates;
     }
+
+    /// <summary>
+    /// How many result pages one request asks for, which is what a search provider charges by. Ten results
+    /// is one page; asking for twenty is two.
+    /// </summary>
+    private static int BillablePages(int results) => Math.Max(1, (results + 9) / 10);
 
     /// <summary>Takes from each list in turn, so neither endpoint monopolises the head of the pool.</summary>
     private static List<RecipeCandidate> Interleave(
@@ -203,6 +219,16 @@ public sealed class SerperDiscoveryProvider : IRecipeDiscoveryProvider
 
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
             using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+
+            // What Serper says this response cost. One integer out of the body and nothing else: the body
+            // itself is never logged, because a provider error page can echo the request back.
+            if (document.RootElement.TryGetProperty("credits", out var credits) &&
+                credits.ValueKind == JsonValueKind.Number &&
+                credits.TryGetInt32(out var charged))
+            {
+                _ledger.RecordReported(charged);
+            }
+
             return source == RecipeCandidateSource.ImageSearch
                 ? ReadImageResults(document.RootElement, query)
                 : ReadOrganicResults(document.RootElement, query);

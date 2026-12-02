@@ -133,7 +133,60 @@ public sealed class SerperImageDiscoveryTests
         Assert.False(RecipeDishConcept.IsUnsuitableSource(url), url);
     }
 
-    private static async Task<List<RecipeCandidate>> Discover(SerperHandler handler, string mode)
+    // ---- What a search costs ------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("ImageSearch", 10, 2)]
+    [InlineData("WebSearch", 10, 2)]
+    [InlineData("Combined", 10, 4)]
+    [InlineData("ImageSearch", 20, 4)]
+    [InlineData("Combined", 20, 8)]
+    public async Task A_search_is_charged_per_request_not_per_query(string mode, int results, int expected)
+    {
+        // Two queries, and the ledger counted two whatever the mode -- so a ceiling of 23 credits would
+        // have permitted 46 requests in Combined mode, where each query asks both indexes. The shipped
+        // ImageSearch mode at ten results still comes to one per query, which is why the recorded rate of
+        // four credits per search was right and the error stayed latent.
+        var ledger = new SerperCreditLedger();
+
+        await Discover(new SerperHandler(), mode, ledger, results);
+
+        Assert.Equal(expected, ledger.Used);
+    }
+
+    [Fact]
+    public async Task What_serper_said_it_charged_is_recorded_beside_what_was_claimed()
+    {
+        // The claim is a calculation made before the request goes out; this is the provider's own figure,
+        // read out of the response. Reported separately, so a divergence shows up as a divergence rather
+        // than silently replacing the number the ceiling was enforced on.
+        var ledger = new SerperCreditLedger();
+
+        await Discover(new SerperHandler(), "Combined", ledger, 10);
+
+        Assert.Equal(4, ledger.Used);
+        Assert.Equal(4, ledger.Reported);
+    }
+
+    [Fact]
+    public async Task A_ceiling_refuses_the_whole_search_rather_than_half_of_it()
+    {
+        var ledger = new SerperCreditLedger();
+        ledger.Begin(3);
+
+        // Two queries in Combined mode is four requests, and three credits will not cover it.
+        var refused = await Assert.ThrowsAsync<SerperBudgetExhaustedException>(
+            () => Discover(new SerperHandler(), "Combined", ledger, 10));
+
+        Assert.Contains("ceiling reached", refused.Message);
+        Assert.Equal(0, ledger.Used);
+    }
+
+    private static Task<List<RecipeCandidate>> Discover(SerperHandler handler, string mode) =>
+        Discover(handler, mode, new SerperCreditLedger(), 10);
+
+    private static async Task<List<RecipeCandidate>> Discover(
+        SerperHandler handler, string mode, SerperCreditLedger ledger, int results)
     {
         var options = Microsoft.Extensions.Options.Options.Create(new RecipeCatalogOptions
         {
@@ -143,8 +196,8 @@ public sealed class SerperImageDiscoveryTests
                 ApiKey = "test-key",
                 DiscoveryMode = mode,
                 MaxQueries = 2,
-                ResultsPerQuery = 10,
-                ImageResultsPerQuery = 10,
+                ResultsPerQuery = results,
+                ImageResultsPerQuery = results,
                 MaxConcurrentQueries = 4,
                 TimeoutSeconds = 10,
             },
@@ -153,12 +206,12 @@ public sealed class SerperImageDiscoveryTests
         var provider = new SerperDiscoveryProvider(
             new HttpClient(handler) { BaseAddress = new Uri("https://google.serper.dev/") },
             options,
-            new SerperCreditLedger(),
-                NullLogger<SerperDiscoveryProvider>.Instance);
+            ledger,
+            NullLogger<SerperDiscoveryProvider>.Instance);
 
         var candidates = await provider.DiscoverAsync(
             ["rack of lamb recipe", "rack of lamb dinner recipe"],
-            10,
+            results,
             CancellationToken.None);
 
         return candidates.ToList();
@@ -176,7 +229,7 @@ public sealed class SerperImageDiscoveryTests
               {"link":"https://www.greatbritishchefs.com/recipes/rack-of-lamb-web","title":"Rack of lamb","snippet":"A recipe."},
               {"link":"https://www.bbcgoodfood.com/recipes/shared-brisket","title":"Brisket","snippet":"A recipe."},
               {"link":"https://www.olivemagazine.com/recipes/best-lamb-recipes","title":"30 best lamb recipes","snippet":"A roundup."}
-            ]}
+            ],"credits":1}
             """;
 
         private const string ImagePayload = """
@@ -184,7 +237,7 @@ public sealed class SerperImageDiscoveryTests
               {"link":"https://www.greatbritishchefs.com/recipes/rack-of-lamb","title":"Rack of lamb","source":"Great British Chefs","domain":"greatbritishchefs.com","imageUrl":"https://cdn.example.test/lamb-full.jpg","thumbnailUrl":"https://encrypted-tbn0.gstatic.test/lamb-thumb.jpg"},
               {"link":"https://www.pinterest.co.uk/pin/123456789/","title":"Rack of lamb idea","source":"Pinterest","imageUrl":"https://cdn.example.test/pin.jpg","thumbnailUrl":"https://encrypted-tbn0.gstatic.test/pin.jpg"},
               {"link":"https://www.bbcgoodfood.com/recipes/shared-brisket","title":"Brisket","source":"BBC Good Food","imageUrl":"https://cdn.example.test/brisket.jpg","thumbnailUrl":"https://encrypted-tbn0.gstatic.test/brisket.jpg"}
-            ]}
+            ],"credits":1}
             """;
 
         protected override Task<HttpResponseMessage> SendAsync(

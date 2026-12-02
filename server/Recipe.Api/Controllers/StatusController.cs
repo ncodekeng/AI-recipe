@@ -46,6 +46,7 @@ public sealed class StatusController(
             recipeProviderConfigured,
             ledger.Used,
             ledger.Ceiling,
+            ledger.Reported,
             typeof(StatusController).Assembly.ManifestModule.ModuleVersionId.ToString("N")[..12],
             environment.EnvironmentName,
             foodAiOptions.Value.QueryPlanning.Mode));
