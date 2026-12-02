@@ -906,6 +906,35 @@ public sealed class PublisherRecipePageClient
                 continue;
             }
 
+            try
+            {
+                mapped.Add(Read(original));
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                // Every pattern here is anchored and atomic, and none of them backtracks: the timeout is
+                // wall-clock, so a loaded machine can cross 100ms on a line that normally takes
+                // microseconds. Observed on 2 December 2026 in the offline suite, where one line's
+                // quantity prefix timed out under full parallel load and the exception travelled all the
+                // way out of the search -- which in production is a customer losing the whole batch
+                // because one publisher wrote one awkward line on a busy afternoon.
+                //
+                // So the line is kept as the publisher wrote it. An amount we could not parse is a worse
+                // ingredient, not a reason to have no recipes.
+                _logger.LogWarning(
+                    "An ingredient line took too long to read; keeping it as the publisher wrote it.");
+                mapped.Add(new RecipeIngredient(
+                    "As listed by the publisher", Truncate(original, 120), OriginalText: original));
+            }
+        }
+
+        return mapped
+            .GroupBy(item => item.OriginalText, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.First())
+            .ToList();
+
+        RecipeIngredient Read(string original)
+        {
             var modelMatch = modelIngredients
                 .OrderByDescending(item => item.Name.Length)
                 .FirstOrDefault(item => _normalizer.Matches(item.Name, original));
@@ -919,18 +948,13 @@ public sealed class PublisherRecipePageClient
                 name = original;
             }
 
-            mapped.Add(new RecipeIngredient(
+            return new RecipeIngredient(
                 string.IsNullOrWhiteSpace(exactAmount)
                     ? modelMatch?.Amount ?? "As listed by the publisher"
                     : exactAmount,
                 Truncate(name.Trim(), 120),
-                OriginalText: original));
+                OriginalText: original);
         }
-
-        return mapped
-            .GroupBy(item => item.OriginalText, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group.First())
-            .ToList();
     }
 
     private int CalculateRecipeScore(
