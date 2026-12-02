@@ -215,7 +215,7 @@ public sealed class LlmQueryPlanner(
 
         var outputText = ExtractOutputText(document.RootElement);
         var parsed = ReadQueries(outputText);
-        var validation = Validate(parsed, request, wantedQueries);
+        var validation = Validate(parsed, request, wantedQueries, normalizer);
         if (validation is not null)
         {
             // What was actually returned, so a rejection can be diagnosed rather than guessed at. Search
@@ -461,7 +461,8 @@ public sealed class LlmQueryPlanner(
     internal static string? Validate(
         IReadOnlyList<PlannedQuery> queries,
         GenerateRecipesRequest request,
-        int wantedQueries)
+        int wantedQueries,
+        IngredientNormalizer? normalizer = null)
     {
         var wanted = Math.Clamp(wantedQueries, 1, 8);
         if (queries.Count != wanted)
@@ -499,10 +500,47 @@ public sealed class LlmQueryPlanner(
         var dishQueries = queries
             .Where(entry => !entry.Intent.Equals("basket", StringComparison.OrdinalIgnoreCase))
             .ToList();
-        var families = dishQueries.Select(CanonicalFamily).ToList();
-        if (families.Distinct(StringComparer.OrdinalIgnoreCase).Count() != families.Count)
+
+        // A shape of dish changes what diversity means. Asked for a Salad, every query should be a salad,
+        // and the family rule below then rejected the whole plan for "salad, salad, salad" -- measured on
+        // 2 December 2026 over 38 baskets, where it threw away 14 of the existing prompt's plans and 18 of
+        // the improved one's, every single rejection this one rule. Worse, it let through exactly the
+        // plans that broke the filter: a Sandwich basket survived on a panini and a bruschetta, a Salad
+        // basket on a roast and a stew, because those were different families.
+        //
+        // So for a strict form the test becomes what it was always for: are these four searches actually
+        // different searches? A different dish, different ingredients or a different strategy all count;
+        // the same search reworded does not.
+        //
+        // The ordinary case keeps the family rule, with the family resolved rather than believed. Measured
+        // the same day, 13 of the improved prompt's 31 ordinary plans were turned down for "two queries
+        // were the same dinner" where the colliding families were "breakfast, breakfast, breakfast",
+        // "main course, main course" and "egg dish, egg dish": labels for an occasion or for nothing in
+        // particular, which name no dish and then collide with each other by saying nothing.
+        if (MealTypeFit.IsStrictDishForm(request.MealType))
         {
-            return "two queries were the same dinner: " + string.Join(", ", families);
+            var strictFailure = ValidateStrictFormPlan(queries, request, normalizer);
+            if (strictFailure is not null)
+            {
+                return strictFailure;
+            }
+        }
+        else
+        {
+            var ordinaryFailure = ValidateOrdinaryPlan(dishQueries, request, normalizer);
+            if (ordinaryFailure is not null)
+            {
+                return ordinaryFailure;
+            }
+        }
+
+        // The meal type is a filter on the whole batch exactly as the cuisine is, and nothing here checked
+        // it. A roast and a gratin came back for a Salad with the plan reported valid; both would be
+        // refused by the gate that judges the pages, after the credits had been spent.
+        var mealTypeFailure = ValidateMealType(queries, request);
+        if (mealTypeFailure is not null)
+        {
+            return mealTypeFailure;
         }
 
         // A chosen cuisine is a filter on the whole batch, so a plan that reaches into another kitchen is
@@ -523,13 +561,275 @@ public sealed class LlmQueryPlanner(
         return null;
     }
 
-    /// <summary>The family a dish belongs to, resolved through the same table the batch is judged by.</summary>
-    private static string CanonicalFamily(PlannedQuery entry) =>
-        CuisineDishes.FamilyOf(CuisineDishes.DishNameFrom(entry.DishConcept))
-        ?? CuisineDishes.FamilyOf(CuisineDishes.DishNameFrom(entry.DishFamily))
-        ?? DishFamily.Of(entry.DishConcept)
-        ?? DishFamily.Of(entry.DishFamily)
-        ?? entry.DishFamily.ToLowerInvariant();
+    /// <summary>
+    /// Every query has to target the dish form that was asked for.
+    ///
+    /// Judged on the query text and on the dish concept, through MealTypeFit -- the same judgement the
+    /// pages themselves face, so a query cannot pass planning and then be refused on arrival. The model's
+    /// declared family is deliberately not trusted on its own: in the measured run the family was right
+    /// and the query wrong ("Potato and green bean gratin with Dijon mustard", family "gratin"), and the
+    /// reverse never happened.
+    ///
+    /// Occasions keep the looser rule they already had. Breakfast, Lunch, Dinner and Snack are what a
+    /// publisher rarely states, so only an outright contradiction counts: a stew is a perfectly good
+    /// dinner and must not be rejected for failing to say so. "Any" and no meal type restrict nothing.
+    /// </summary>
+    private static string? ValidateMealType(IReadOnlyList<PlannedQuery> queries, GenerateRecipesRequest request)
+    {
+        var mealType = request.MealType?.Trim() ?? string.Empty;
+        if (mealType.Length == 0 || mealType.Equals("Any", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var strict = MealTypeFit.IsStrictDishForm(mealType);
+        foreach (var entry in queries)
+        {
+            foreach (var text in Candidates(entry))
+            {
+                var verdict = MealTypeFit.Assess(mealType, null, text);
+                var rejected = strict ? !verdict.Accepted : MealTypeFit.IsConfirmedMismatch(verdict.Standing);
+                if (rejected)
+                {
+                    return $"a query did not target {mealType}: {text} ({verdict.Reason})";
+                }
+            }
+        }
+
+        return null;
+
+        static IEnumerable<string> Candidates(PlannedQuery entry)
+        {
+            yield return entry.Query;
+            if (entry.DishConcept.Length > 0 &&
+                !entry.DishConcept.Equals(entry.Query, StringComparison.OrdinalIgnoreCase))
+            {
+                yield return entry.DishConcept;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Are four searches for one shape of dish actually four searches?
+    ///
+    /// Three things can make them different: the dish, the ingredients, or the strategy. A plan fails only
+    /// when two queries differ in none of them -- same dish, same ingredients, same intent -- or when the
+    /// words themselves are near enough identical that a search engine would answer twice with the same
+    /// page.
+    /// </summary>
+    private static string? ValidateStrictFormPlan(
+        IReadOnlyList<PlannedQuery> queries,
+        GenerateRecipesRequest request,
+        IngredientNormalizer? normalizer)
+    {
+        var shaped = Shape(queries, request, normalizer);
+
+        for (var first = 0; first < shaped.Count; first++)
+        {
+            for (var second = first + 1; second < shaped.Count; second++)
+            {
+                var failure = SameSearchFailure(shaped[first], shaped[second]);
+                if (failure is not null)
+                {
+                    return failure;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Four different dinners, where no shape of dish was asked for.
+    ///
+    /// The rule is the one that was always here -- two queries for one dish family are one dinner under
+    /// two names -- with the family resolved from the query and the dish concept rather than read off the
+    /// model's dish_family field. That field is a label the model writes, and it writes occasions
+    /// ("breakfast"), courses ("main course") and placeholders ("egg dish") into it. Those agree with each
+    /// other while naming no dish at all, so believing them threw away plans whose four queries were four
+    /// different dinners.
+    ///
+    /// A generic label is not a family, and it is not a free pass either: where nothing resolves the dish,
+    /// the pair falls through to the question the strict forms ask -- is this actually a second search, by
+    /// its dish, its ingredients or its strategy?
+    /// </summary>
+    private static string? ValidateOrdinaryPlan(
+        IReadOnlyList<PlannedQuery> queries,
+        GenerateRecipesRequest request,
+        IngredientNormalizer? normalizer)
+    {
+        var shaped = Shape(queries, request, normalizer);
+
+        for (var first = 0; first < shaped.Count; first++)
+        {
+            for (var second = first + 1; second < shaped.Count; second++)
+            {
+                var left = shaped[first];
+                var right = shaped[second];
+
+                if (left.Family is not null && right.Family is not null)
+                {
+                    if (left.Family.Equals(right.Family, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return $"two queries were the same dinner: {left.Family}";
+                    }
+
+                    continue;
+                }
+
+                var failure = SameSearchFailure(left, right);
+                if (failure is not null)
+                {
+                    return failure;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>One query reduced to what makes it a search of its own.</summary>
+    private sealed record Shaped(
+        string Query,
+        string Intent,
+        string Dish,
+        string? Family,
+        HashSet<string> Ingredients,
+        HashSet<string> Words);
+
+    private static List<Shaped> Shape(
+        IReadOnlyList<PlannedQuery> queries,
+        GenerateRecipesRequest request,
+        IngredientNormalizer? normalizer) =>
+        queries.Select(entry => new Shaped(
+            entry.Query,
+            entry.Intent.Trim().ToLowerInvariant(),
+            CuisineDishes.DishNameFrom(entry.DishConcept)
+                ?? CuisineDishes.DishNameFrom(entry.Query)
+                ?? entry.DishConcept.Trim().ToLowerInvariant(),
+            ResolvedFamily(entry),
+            NamedIngredients(entry.Query, request, normalizer),
+            MeaningfulWords(entry.Query))).ToList();
+
+    /// <summary>Why these two queries are one search, or null when they are two.</summary>
+    private static string? SameSearchFailure(Shaped left, Shaped right)
+    {
+        var sameDish = left.Dish.Equals(right.Dish, StringComparison.OrdinalIgnoreCase);
+        if (sameDish && left.Ingredients.SetEquals(right.Ingredients) &&
+            left.Intent.Equals(right.Intent, StringComparison.OrdinalIgnoreCase))
+        {
+            return $"two queries were the same search: {left.Query} / {right.Query}";
+        }
+
+        // Wording alone is not a difference: the same search typed twice is the same search, whatever the
+        // model called the strategy. But it has to be the same search. Measured on 2 December 2026, this
+        // rule on its own threw away a good plan whose first query listed the basket -- "French potato
+        // green bean tomato egg salad" -- and whose second named the dish -- "French nicoise salad with
+        // potatoes green beans eggs tomatoes". Nine words in ten shared, and two different searches: one
+        // finds whatever matches the ingredients, the other finds a nicoise. Naming a dish the other query
+        // does not name is a real difference, so the words only condemn a pair reaching for the same dish.
+        if (!sameDish)
+        {
+            return null;
+        }
+
+        var overlap = left.Words.Count == 0 || right.Words.Count == 0
+            ? 0d
+            : (double)left.Words.Intersect(right.Words, StringComparer.OrdinalIgnoreCase).Count()
+              / Math.Max(left.Words.Count, right.Words.Count);
+
+        return overlap >= 0.85d
+            ? $"two queries were the same words: {left.Query} / {right.Query}"
+            : null;
+    }
+
+    /// <summary>The basket ingredients a query actually names, as concepts.</summary>
+    private static HashSet<string> NamedIngredients(
+        string query,
+        GenerateRecipesRequest request,
+        IngredientNormalizer? normalizer)
+    {
+        var named = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var text = query.ToLowerInvariant();
+        foreach (var item in request.Ingredients)
+        {
+            var original = item.Name?.Trim() ?? string.Empty;
+            if (original.Length == 0)
+            {
+                continue;
+            }
+
+            var concept = normalizer?.Normalize(original) ?? original.ToLowerInvariant();
+            if (text.Contains(original.ToLowerInvariant(), StringComparison.Ordinal) ||
+                (concept.Length > 0 && text.Contains(concept, StringComparison.Ordinal)))
+            {
+                named.Add(concept.Length > 0 ? concept : original.ToLowerInvariant());
+            }
+        }
+
+        return named;
+    }
+
+    /// <summary>The words of a query that carry the search, with the scaffolding dropped.</summary>
+    private static HashSet<string> MeaningfulWords(string query)
+    {
+        string[] scaffolding =
+        [
+            "a", "an", "and", "the", "of", "for", "with", "in", "on", "to", "or", "plus",
+            "recipe", "recipes", "best", "easy", "simple", "classic", "homemade", "style", "made",
+        ];
+
+        // Stemmed, so "green beans and eggs" and "green beans and egg" are the same words rather
+        // than 83% of the same words -- the same stemmer the dish table matches titles with.
+        return CulinaryWords.StemAll(query.ToLowerInvariant())
+            .Where(word => word.Length > 2 && !scaffolding.Contains(word, StringComparer.Ordinal))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// The dish family this query is actually reaching for, or null when nothing says.
+    ///
+    /// Resolved through the same table and the same form words that judge the pages, from the dish concept
+    /// and from the query text, which are the two places a dish is actually named. The model's own
+    /// dish_family field is read last and only when it names something: a label that is an occasion, a
+    /// course or a word as empty as "dish" is not a family, and treating it as one made two queries that
+    /// said nothing into two queries that said the same thing.
+    ///
+    /// Null rather than a guess, because the caller has a better question to fall back on than a made-up
+    /// family: whether the two queries are different searches at all.
+    /// </summary>
+    private static string? ResolvedFamily(PlannedQuery entry) =>
+        DishFamily.Of(entry.DishConcept)
+        ?? DishFamily.Of(entry.Query)
+        ?? (IsGenericLabel(entry.DishFamily)
+            ? null
+            : DishFamily.Of(entry.DishFamily) ?? entry.DishFamily.Trim().ToLowerInvariant());
+
+    /// <summary>
+    /// Labels that name no dish: an occasion, a course, or a placeholder built out of an ingredient and
+    /// the word "dish". Observed in the measured run as dish_family values -- "breakfast", "main course",
+    /// "egg dish", "vegetable dish" -- where the queries themselves were four different dinners.
+    /// </summary>
+    private static readonly HashSet<string> GenericLabels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "breakfast", "brunch", "lunch", "dinner", "supper", "snack", "dessert", "pudding",
+        "meal", "main", "mains", "main course", "main dish", "entree", "starter", "appetizer",
+        "appetiser", "side", "sides", "side dish", "dish", "food", "recipe", "any", "other",
+    };
+
+    private static bool IsGenericLabel(string? label)
+    {
+        var value = (label ?? string.Empty).Trim();
+        if (value.Length == 0 || GenericLabels.Contains(value))
+        {
+            return true;
+        }
+
+        // "egg dish", "vegetable dish", "main course", "breakfast recipe": a real word carrying no more
+        // information than the empty one it is attached to.
+        string[] emptyHeads = [" dish", " course", " meal", " recipe", " food"];
+        return emptyHeads.Any(head => value.EndsWith(head, StringComparison.OrdinalIgnoreCase));
+    }
 
     /// <summary>
     /// Another cuisine named in the text, where one was chosen. Word boundaries only: "Mexican" inside

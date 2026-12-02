@@ -7,4 +7,10 @@
     <RootNamespace>Recipe.Api</RootNamespace>
   </PropertyGroup>
 
+  <!-- The test project judges the query planner's validator directly. It is a pure function over a plan,
+       and it does not belong on the public surface of the service. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Recipe.Api.Tests" />
+  </ItemGroup>
+
 </Project>
