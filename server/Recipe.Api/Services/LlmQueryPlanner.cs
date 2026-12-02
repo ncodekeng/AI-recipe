@@ -24,7 +24,8 @@ public sealed record QueryPlan(
     decimal EstimatedCostUsd = 0m,
     long ElapsedMs = 0,
     string? ValidationFailure = null,
-    bool UsedStructuredOutput = false)
+    bool UsedStructuredOutput = false,
+    IReadOnlyList<PlannedQuery>? RejectedQueries = null)
 {
     public static readonly QueryPlan None = new([]);
 
@@ -137,6 +138,16 @@ public sealed class LlmQueryPlanner(
         the cuisine -- "Mexican" is not a dish family.
         """;
 
+    /// <summary>
+    /// EXPERIMENT SEAM, 2 December 2026. Null in production, so the planner behaves exactly as before.
+    /// Set only by the offline prompt comparison, which needs two prompts to travel the same transport --
+    /// same deployment, same schema, same api-version -- or the comparison measures the harness instead of
+    /// the prompt. Remove with the experiment if the prompt is not adopted.
+    /// </summary>
+    internal string? InstructionsOverride { get; init; }
+
+    private string ActiveInstructions => InstructionsOverride ?? Instructions;
+
     private readonly AzureOpenAiOptions _settings = foodAiOptions.Value.AzureOpenAI;
     private readonly QueryPlanningOptions _planning = foodAiOptions.Value.QueryPlanning;
 
@@ -233,7 +244,12 @@ public sealed class LlmQueryPlanner(
             cost,
             0,
             validation,
-            structured);
+            structured,
+            // Kept for measurement, never for use: Queries is empty when validation failed and the caller
+            // falls back, exactly as before. An offline comparison that could only see the plans which
+            // survived validation would be comparing prompts on a sample validation had already filtered,
+            // and the first run of this comparison did precisely that.
+            validation is null ? null : parsed);
     }
 
     /// <summary>The raw response body, or null when the service refused this shape of request.</summary>
@@ -248,7 +264,7 @@ public sealed class LlmQueryPlanner(
                 model = _settings.Deployment,
                 store = false,
                 max_output_tokens = Math.Clamp(_planning.MaxOutputTokens, 200, 2000),
-                instructions = Instructions,
+                instructions = ActiveInstructions,
                 input = BuildInput(request),
                 text = new { format = SchemaFormat() },
             }
@@ -257,7 +273,7 @@ public sealed class LlmQueryPlanner(
                 model = _settings.Deployment,
                 store = false,
                 max_output_tokens = Math.Clamp(_planning.MaxOutputTokens, 200, 2000),
-                instructions = Instructions + "\n" + JsonOutputContract,
+                instructions = ActiveInstructions + "\n" + JsonOutputContract,
                 input = BuildInput(request),
             };
 
