@@ -210,8 +210,9 @@ public sealed class AzureOpenAiClient(
         {
             // Azure's content safety filter refusing the image, rather than anything being broken. It is
             // separated here because it is the one failure the customer can actually act on, and because
-            // retrying it is pointless: the same photo is refused every time. A raw meat or fish photo is
-            // the usual cause, and a recipe app is exactly where people take those.
+            // retrying it is pointless: the same photo is refused every time. A knife or other sharp
+            // utensil in the frame is the usual cause, with raw meat or fish behind it -- and a kitchen
+            // worktop is exactly where both of those are.
             if (responseBody.Contains("content_policy_violation", StringComparison.OrdinalIgnoreCase))
             {
                 throw new PhotoRefusedException(

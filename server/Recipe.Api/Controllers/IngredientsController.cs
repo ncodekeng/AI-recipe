@@ -115,11 +115,18 @@ public sealed class IngredientsController(
             {
                 Status = StatusCodes.Status422UnprocessableEntity,
                 Title = "That photo could not be scanned",
+                // Measured on a photo of runner beans on a chopping board, refused three times out of
+                // three: cropped to the board alone it scanned fine, and the knife lying beside it was
+                // refused on its own. Naming the utensil matters because the customer cannot otherwise
+                // guess what is wrong -- the subject of the photo is plainly a vegetable -- and moving one
+                // object out of shot is a far easier fix than finding a different photo.
                 Detail = uploadedPhotos.Count == 1
-                    ? "The photo was refused by the image safety checks, which happens most often with raw "
-                      + "meat or fish. Try a different photo, or add the ingredients by hand."
-                    : "Every photo was refused by the image safety checks, which happens most often with raw "
-                      + "meat or fish. Try different photos, or add the ingredients by hand.",
+                    ? "The photo was refused by the image safety checks. A knife or other sharp utensil in "
+                      + "shot is the usual cause; raw meat or fish can do it too. Retake it with just the "
+                      + "ingredients in view, or add them by hand."
+                    : "Every photo was refused by the image safety checks. A knife or other sharp utensil "
+                      + "in shot is the usual cause; raw meat or fish can do it too. Retake them with just "
+                      + "the ingredients in view, or add them by hand.",
             });
         }
 
